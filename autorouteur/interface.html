@@ -374,7 +374,7 @@ function majActionsEssai(e) {
   $("#e_reprise").dataset.cle = cle;
   const nomJs = esc(JSON.stringify(e.nom));
   if (e.ancien_format) {
-    $("#e_reprise").innerHTML = `<span class="avert">Essai de l'ancien format (pas fixes de 0,25 mm) : il ne marche plus avec les nouveaux pas de segment (0,05 / 0,1 / 0,5 / 2 mm). On ne peut ni le reprendre, ni afficher ses pistes, ni partir de son modèle. Lancez un nouvel essai.</span>`;
+    $("#e_reprise").innerHTML = `<span class="avert">Essai d'un ancien format du réseau (avant les longueurs de segment variables et le contour de carte en entrée) : il ne marche plus avec le réseau actuel. On ne peut ni le reprendre, ni afficher ses pistes, ni partir de son modèle. Lancez un nouvel essai.</span>`;
     $("#e_modeles").innerHTML = "";
     return;
   }
@@ -442,7 +442,7 @@ function dessinerApercu() {
     <div class="vue-carte"><div>${cote
       ? `<div class="cote"><div><b>Votre piste</b><svg class="plateau" id="plateau"></svg></div><div><b>Proposition de l'IA</b><svg class="plateau" id="plateau2"></svg></div></div>`
       : `<svg class="plateau" id="plateau"></svg>`}
-      <div class="legende">${cote ? "" : `<span><i style="background:#ccc;opacity:.45;height:7px"></i>votre piste (large, pâle)</span><span><i style="background:#fff"></i>proposition de l'IA (fine, contour blanc)</span>`}
+      <div class="legende">${cote ? "" : `<span><i style="background:#ccc;opacity:.45;height:7px"></i>votre piste (large, pâle)</span><span><i style="background:#fff"></i>proposition de l'IA (épaisseur réelle, trait blanc au centre)</span>`}
       ${Object.entries(COUCHES).filter(([c]) => A.plateau.couches.includes(c)).map(([c, k]) => `<span><i style="background:${k}"></i>${c}</span>`).join("")}<span>molette : zoom · glisser : déplacer</span></div>
       <div id="infoEx" class="aide"></div></div>
       <div class="liste-ex"><div style="cursor:default;color:var(--doux)"><span>de la moins bonne à la meilleure</span><span>note</span></div>${ordre.map(i => `<div data-i="${i}" class="${i === exChoisi ? "choisi" : ""}"><span>${esc(ex[i].net || "piste " + ex[i].index)} · ${fr(ex[i].longueur)} mm</span><span>${ex[i].arrive ? "" : "✗ "}${fr(ex[i].note, 0)}</span></div>`).join("") || '<div>Aucune</div>'}</div></div>`;
@@ -475,15 +475,18 @@ function dessinerPlateau() {
   const cache = new Set(ex.segments), cacheV = new Set(ex.vias);
   const ordreC = ["B.Cu", "In2.Cu", "In1.Cu", "F.Cu"];
   let s = "";
-  if (P.contour) s += `<rect x="${P.contour[0]}" y="${P.contour[1]}" width="${P.contour[2] - P.contour[0]}" height="${P.contour[3] - P.contour[1]}" fill="#161c22" stroke="#d8c26b" stroke-width="0.15"/>`;
+  if (P.contour) s += `<rect x="${P.contour[0]}" y="${P.contour[1]}" width="${P.contour[2] - P.contour[0]}" height="${P.contour[3] - P.contour[1]}" fill="#161c22" stroke="${P.bords && P.bords.length ? "none" : "#d8c26b"}" stroke-width="0.15"/>`;
+  // Contour réel de la carte (Edge.Cuts), découpes comprises
+  if (P.bords && P.bords.length) s += `<path d="${P.bords.map(b => `M${b[0]} ${b[1]}L${b[2]} ${b[3]}`).join("")}" fill="none" stroke="#d8c26b" stroke-width="0.15" stroke-linecap="round"/>`;
   for (const c of ordreC) if (!CACHEES.has(c)) s += P.pistes.filter(t => t[5] === c && !cache.has(t[6])).map(t => `<line x1="${t[0]}" y1="${t[1]}" x2="${t[2]}" y2="${t[3]}" stroke="${COUCHES[c] || "#888"}" stroke-width="${t[4]}" stroke-linecap="round" opacity=".35"/>`).join("");
   s += P.pads.filter(p => p[6] === "*" || !CACHEES.has(p[6])).map(p => { const r = p[5] === "circle" || p[5] === "oval" ? Math.min(p[2], p[3]) / 2 : p[5] === "roundrect" ? p[7] : 0;
     return `<rect x="${-p[2] / 2}" y="${-p[3] / 2}" width="${p[2]}" height="${p[3]}" rx="${r}" transform="translate(${p[0]} ${p[1]}) rotate(${-p[4]})" fill="${p[6] === "*" ? "#b8a24a" : COUCHES[p[6]] || "#888"}" opacity=".6"/>`; }).join("");
   s += P.vias.filter(v => !cacheV.has(v[3])).map(v => `<circle cx="${v[0]}" cy="${v[1]}" r="${v[2] / 2}" fill="#9aa4ad" opacity=".5"/>`).join("");
   const w = ex.largeur || 0.25, cote = AFFICHAGE === "cote";
   const ref = chemins(ex.reference, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${cote ? Math.max(w, 0.2) : Math.max(w * 2.2, 0.45)}" stroke-linecap="round" stroke-linejoin="round" opacity="${cote ? 1 : .45}"`);
-  const prop = chemins(ex.propose, () => `fill="none" stroke="#fff" stroke-width="${Math.max(w * 0.9, 0.2)}" stroke-linecap="round" stroke-linejoin="round"`)
-    + chemins(ex.propose, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${Math.max(w * 0.45, 0.1)}" stroke-linecap="round" stroke-linejoin="round"`);
+  // Piste de l'IA dessinée à son épaisseur réelle (celle de votre piste), avec un trait blanc au centre
+  const prop = chemins(ex.propose, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"`)
+    + chemins(ex.propose, () => `fill="none" stroke="#fff" stroke-width="${Math.min(0.05, w * 0.3)}" stroke-linecap="round" stroke-linejoin="round"`);
   const r0 = ex.reference[0], r1 = ex.reference.at(-1);
   const bouts = `<circle cx="${r0[0]}" cy="${r0[1]}" r="0.35" fill="none" stroke="#7cf29a" stroke-width="0.1"/><circle cx="${r1[0]}" cy="${r1[1]}" r="0.35" fill="none" stroke="#ff7b7b" stroke-width="0.1"/>`;
   const svg = $("#plateau"), svg2 = $("#plateau2");

@@ -14,7 +14,9 @@ Ce que voit le réseau à chaque pas (voir `observe`) :
 * une grille globale 32 x 32 (pas de 2 mm, soit 64 mm de côté) ;
   chacune avec, pour chaque couche : zones interdites (autres équipotentielles + isolement,
   zones interdites, hors carte) et cuivre de la même équipotentielle ; plus le chevelu des
-  connexions non routées et la position de la cible ;
+  connexions non routées, le dehors de la carte (contour Edge.Cuts réel, découpes comprises)
+  et la position de la cible. Les obstacles y sont élargis de la demi-épaisseur de la piste
+  + l'isolement : le réseau « voit » où l'axe de SA piste peut passer ;
 * quelques nombres : direction et distance de la cible, couche actuelle et couche cible,
   direction actuelle, nombre de vias posés, largeur de piste, type de signal
   (déduit du nom de l'équipotentielle : masse, alimentation, horloge, paire différentielle, analogique, signal).
@@ -42,11 +44,13 @@ LONGUEURS = (0.05, 0.1, 0.5, 2.0)
 GRILLE = 0.05       # mm, pas de la grille des positions (plus petite longueur)
 PAS = 0.25          # mm, pas de référence : nombre max de pas d'un exercice, échantillonnage des notes
 PAS_REF = 0.1       # mm, écart entre les points de votre tracé utilisés par la note et le professeur
-# Format des actions : 1 = 8 directions par pas de 0,25 mm (anciens modèles, incompatibles),
-# 2 = 8 directions x 4 longueurs. Enregistré dans chaque modèle et chaque essai.
-FORMAT_ACTIONS = 2
-ANCIEN_FORMAT = ("modèle de l'ancien format (pas fixes de 0,25 mm) : il ne marche plus avec les "
-                 "nouveaux pas de 0,05 / 0,1 / 0,5 / 2 mm. Lancez un nouvel essai.")
+# Format du réseau (entrées et actions), enregistré dans chaque modèle et chaque essai :
+# 1 = 8 directions par pas de 0,25 mm ; 2 = 8 directions x 4 longueurs ;
+# 3 = + contour réel de la carte (canal à part) et isolement en entrée.
+# Un modèle d'un autre format ne peut pas servir (nombre de poids différent).
+FORMAT_ACTIONS = 3
+ANCIEN_FORMAT = ("modèle d'un ancien format (avant les longueurs de segment variables et le contour "
+                 "de carte en entrée) : il ne marche plus avec le réseau actuel. Lancez un nouvel essai.")
 # Ce que « voit » le réseau. Chaque vue = (nombre de cases de côté, taille d'une case en mm).
 # Toutes les vues sont centrées sur la tête de piste.
 VISIONS = {
@@ -79,10 +83,13 @@ NB_DIRECTIONS = 8
 NB_LONGUEURS = len(LONGUEURS)
 NB_MOUVEMENTS = NB_DIRECTIONS * NB_LONGUEURS   # action a < NB_MOUVEMENTS : direction a % 8, longueur a // 8
 NB_ACTIONS = NB_MOUVEMENTS + 3          # + via vers l'une des 3 autres couches
-CANAUX_STATIQUES = 2 * NB_COUCHES + 1   # interdit x4, même équipotentielle x4, chevelu
+CANAUX_STATIQUES = 2 * NB_COUCHES + 2   # interdit x4, même équipotentielle x4, chevelu, hors carte
+CANAL_HORS_CARTE = 2 * NB_COUCHES + 1
 CANAUX = CANAUX_STATIQUES + 1           # + cible
 TYPES_SIGNAL = ["signal", "masse", "alimentation", "horloge", "paire_differentielle", "analogique"]
-NB_SCALAIRES = 3 + NB_COUCHES * 2 + (NB_DIRECTIONS + 1) + 3 + len(TYPES_SIGNAL)
+# direction et distance de la cible (3), couche actuelle et couche cible (2 x 4), direction
+# actuelle (9), vias posés, épaisseur de la piste, isolement, plusieurs couches (4), type de signal (6)
+NB_SCALAIRES = 3 + NB_COUCHES * 2 + (NB_DIRECTIONS + 1) + 4 + len(TYPES_SIGNAL)
 TOLERANCE_GRILLE = 0.05                 # mm, marge pour l'imprécision des cases
 MARGE_ECHANTILLON = 0.005               # mm, couvre l'écart entre deux points de contrôle d'un segment
 MARGE_EXACT = 0.2                       # mm : près d'un obstacle, la distance est calculée exactement
@@ -197,6 +204,28 @@ class Probleme:
         self.__dict__.update(kw)
 
 
+def hors_carte(board, x0, y0, W, H, cell, points_dedans=()):
+    """Cases (H, W) hors de la carte : à l'extérieur du contour Edge.Cuts ou dans une découpe.
+    Si le contour est incomplet (un point de la piste tombe « dehors »), on se rabat sur le
+    rectangle englobant du contour. Sans contour : rien n'est hors carte."""
+    cx = x0 + (np.arange(W) + 0.5) * cell
+    cy = y0 + (np.arange(H) + 0.5) * cell
+    if board.edges:
+        dedans = pcbmod.interieur_carte(board.edges, x0, y0, W, H, cell)
+        ok = True
+        for px, py in points_dedans:
+            i, j = int((py - y0) / cell), int((px - x0) / cell)
+            if 0 <= i < H and 0 <= j < W and not dedans[i, j]:
+                ok = False
+                break
+        if ok:
+            return ~dedans
+    if board.outline:
+        bx0, by0, bx1, by1 = board.outline
+        return (cy[:, None] < by0) | (cy[:, None] > by1) | (cx[None, :] < bx0) | (cx[None, :] > bx1)
+    return np.zeros((H, W), bool)
+
+
 def preparer(board, ex, autres_exercices=(), nb_retires=0, rng=None, marge=None):
     """Transforme un exercice en grilles pour le simulateur.
 
@@ -304,12 +333,14 @@ def preparer(board, ex, autres_exercices=(), nb_retires=0, rng=None, marge=None)
             k = slots.get(l)
             if k is not None:
                 _fill_polygon(zones[k], x0, y0, ko.polygon)
-    if board.outline:
-        bx0, by0, bx1, by1 = board.outline
-        cx = x0 + (np.arange(W) + 0.5) * CASE
-        cy = y0 + (np.arange(H) + 0.5) * CASE
-        dehors = (cy[:, None] < by0) | (cy[:, None] > by1) | (cx[None, :] < bx0) | (cx[None, :] > bx1)
-        zones |= dehors[None]
+    # Bord de carte : le contour réel (Edge.Cuts), découpes comprises. L'isolement au bord est
+    # celui de la carte (min_copper_edge_clearance) s'il est plus grand que celui des pistes.
+    pts_piste = [(p[0], p[1]) for p in path]
+    clr_bord = board.edge_clearance if board.edge_clearance is not None else clr
+    dehors = hors_carte(board, x0, y0, W, H, CASE, pts_piste)
+    if clr_bord > clr and dehors.any():
+        dehors = ndimage.distance_transform_edt(~dehors) * CASE < (clr_bord - clr)
+    zones |= dehors[None]
 
     valid = np.zeros(NB_COUCHES, bool)
     for l, k in slots.items():
@@ -374,12 +405,13 @@ def preparer(board, ex, autres_exercices=(), nb_retires=0, rng=None, marge=None)
                     k = slots.get(l)
                     if k is not None:
                         _fill_polygon(grosse[k], gx0, gy0, ko.polygon, CASE_GROSSE)
-        if board.outline:
-            bx0, by0, bx1, by1 = board.outline
-            cx = gx0 + (np.arange(GW) + 0.5) * CASE_GROSSE
-            cy = gy0 + (np.arange(GH) + 0.5) * CASE_GROSSE
-            dehors = (cy[:, None] < by0) | (cy[:, None] > by1) | (cx[None, :] < bx0) | (cx[None, :] > bx1)
-            grosse[:NB_COUCHES] |= dehors[None]
+        # Bord de carte : canal à part (le réseau voit le contour), et dans les zones interdites,
+        # élargi comme les autres obstacles de l'épaisseur de la piste + l'isolement au bord
+        dehors_g = hors_carte(board, gx0, gy0, GW, GH, CASE_GROSSE, pts_piste)
+        grosse[CANAL_HORS_CARTE] = dehors_g
+        if dehors_g.any():
+            proche_bord = ndimage.distance_transform_edt(~dehors_g) * CASE_GROSSE < width / 2 + clr_bord + marge_case - CASE_GROSSE / 2
+            grosse[:NB_COUCHES] |= (dehors_g | proche_bord)[None]
         grosse[:NB_COUCHES][~valid] = True
         for (ax, ay, bx, by) in chevelu:
             _fill_capsule(grosse[2 * NB_COUCHES], gx0, gy0, ax, ay, bx, by, marge_case, CASE_GROSSE)
@@ -489,6 +521,7 @@ class Lot:
             GW = max(pb.rasters[cell][0].shape[2] for pb in problemes)
             gros = np.zeros((E, GH, GW, CANAUX_STATIQUES), np.uint8)
             gros[..., :NB_COUCHES] = 1  # hors de la zone connue : interdit
+            gros[..., CANAL_HORS_CARTE] = 1
             for e, pb in enumerate(problemes):
                 r = pb.rasters[cell][0]
                 gros[e, :r.shape[1], :r.shape[2]] = np.moveaxis(r, 0, -1)
@@ -615,7 +648,7 @@ class Lot:
         return grid[e, iy, ix]
 
     def observe(self, st, p0=0, p1=None):
-        """Ce que voient les individus p0 à p1 : liste de vues (E, p, C, n, n) et nombres (E, p, 29)."""
+        """Ce que voient les individus p0 à p1 : liste de vues (E, p, C, n, n) et nombres (E, p, NB_SCALAIRES)."""
         pos = st["pos"][:, p0:p1]
         E, P = pos.shape[:2]
 
@@ -638,7 +671,8 @@ class Lot:
             oh(st["slot"][:, p0:p1], NB_COUCHES), oh(self.end_slot[:, None].expand(E, P), NB_COUCHES),
             oh(st["heading"][:, p0:p1], NB_DIRECTIONS + 1),
             st["nvia"][:, p0:p1, None] / 4.0,
-            self.width[:, None, None].expand(E, P, 1),
+            self.width[:, None, None].expand(E, P, 1),      # épaisseur imposée de la piste (mm)
+            self.clr[:, None, None].expand(E, P, 1),        # isolement de la carte (mm)
             (self.valid.sum(-1, keepdim=True)[:, None, :].expand(E, P, 1) > 2).float(),
             oh(self.type_signal[:, None].expand(E, P), len(TYPES_SIGNAL)),
         ], -1)

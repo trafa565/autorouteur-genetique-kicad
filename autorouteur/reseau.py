@@ -7,7 +7,7 @@ décisions de tous les individus en parallèle (convolutions groupées).
 Structure (elle s'adapte à la vision choisie, voir simulateur.VISIONS) :
   pour chaque vue (10 canaux x n x n cases) : une « tour » de convolutions 3x3 qui divisent
   la taille par 2 à chaque étage, jusqu'à 5 x 5 cases ou moins ;
-  + 29 nombres (direction et distance de la cible, couches, direction actuelle, type de signal...)
+  + 30 nombres (direction et distance de la cible, couches, direction actuelle, épaisseur imposée de la piste, isolement, type de signal...)
   -> couche dense -> 35 actions (8 directions x 4 longueurs de segment, + 3 vias)
   + un « instinct » qui pousse vers la cible (sa force est un gène, elle évolue aussi).
 

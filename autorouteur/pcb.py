@@ -112,6 +112,8 @@ class Board:
     pads: list = field(default_factory=list)
     keepouts: list = field(default_factory=list)
     outline: tuple = None          # (xmin, ymin, xmax, ymax) du contour Edge.Cuts
+    edges: list = field(default_factory=list)   # contour Edge.Cuts en segments (x1, y1, x2, y2)
+    edge_clearance: float = None   # isolement cuivre / bord de carte (None : celui des pistes)
     clearance: float = DEFAULT_CLEARANCE
     arc_count: int = 0
 
@@ -199,6 +201,9 @@ def load(path, name=None, clearance=None):
     pro = _clearance_from_project(str(path)[:-len(".kicad_pcb")] + ".kicad_pro")
     if pro is not None:
         board.clearance = pro
+    bord = _edge_clearance_from_project(str(path)[:-len(".kicad_pcb")] + ".kicad_pro")
+    if bord is not None:
+        board.edge_clearance = bord
     if clearance is not None:
         board.clearance = clearance
     return board
@@ -214,6 +219,16 @@ def _clearance_from_project(path):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
+
+
+def _edge_clearance_from_project(path):
+    """Isolement minimal cuivre / bord de carte du .kicad_pro (KiCad 6+), ou None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return float(data["board"]["design_settings"]["rules"]["min_copper_edge_clearance"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def from_tree(root, name="carte"):
@@ -244,6 +259,8 @@ def from_tree(root, name="carte"):
     setup = child(root, "setup")
     if setup is not None and value(setup, "clearance"):
         board.clearance = float(value(setup, "clearance"))
+    if setup is not None and value(setup, "edge_clearance"):
+        board.edge_clearance = float(value(setup, "edge_clearance"))
     for nc in children(root, "net_class"):
         if nc[1] == "Default" and value(nc, "clearance"):
             board.clearance = float(value(nc, "clearance"))
@@ -342,21 +359,94 @@ def from_tree(root, name="carte"):
         if len(xy) >= 3:
             board.keepouts.append(Keepout(zl, xy, tracks, vias))
 
-    # Contour de la carte
-    xs, ys = [], []
-    for kind in ("gr_line", "gr_rect", "gr_arc", "gr_poly", "gr_circle"):
-        for g in children(root, kind):
-            if value(g, "layer") != "Edge.Cuts":
-                continue
-            for key in ("start", "end", "mid", "center"):
-                p = floats(g, key)
-                if p:
-                    xs.append(p[0]); ys.append(p[1])
-            pts = child(g, "pts")
-            if pts:
-                for p in pts[1:]:
-                    if isinstance(p, list) and p[0] == "xy":
-                        xs.append(float(p[1])); ys.append(float(p[2]))
-    if xs:
+    # Contour de la carte (Edge.Cuts) : contour extérieur, découpes intérieures, y compris celles
+    # dessinées dans les composants. Gardé sous forme de petits segments droits.
+    for g in _enfants_graphiques(root, "gr_"):
+        board.edges += _edge_segments(g, lambda x, y: (x, y))
+    for fp in children(root, "footprint") + children(root, "module"):
+        at = floats(fp, "at") or [0, 0]
+        fx, fy, frot = at[0], at[1], (at[2] if len(at) > 2 else 0.0)
+
+        def vers_carte(x, y, fx=fx, fy=fy, frot=frot):
+            dx, dy = _rotate(x, y, frot)
+            return fx + dx, fy + dy
+        for g in _enfants_graphiques(fp, "fp_"):
+            board.edges += _edge_segments(g, vers_carte)
+    if board.edges:
+        xs = [v for s in board.edges for v in (s[0], s[2])]
+        ys = [v for s in board.edges for v in (s[1], s[3])]
         board.outline = (min(xs), min(ys), max(xs), max(ys))
     return board
+
+
+def _enfants_graphiques(node, prefixe):
+    out = []
+    for kind in ("line", "rect", "arc", "poly", "circle", "curve"):
+        out += [g for g in children(node, prefixe + kind) if value(g, "layer") == "Edge.Cuts"]
+    return out
+
+
+def _edge_segments(g, tf):
+    """Segments (x1, y1, x2, y2) d'un élément graphique de Edge.Cuts, en coordonnées de la carte."""
+    kind = g[0].split("_", 1)[1]
+    pts = []
+    st, en = floats(g, "start"), floats(g, "end")
+    if kind == "line" and st and en:
+        pts = [tuple(st), tuple(en)]
+    elif kind == "rect" and st and en:
+        pts = [(st[0], st[1]), (en[0], st[1]), (en[0], en[1]), (st[0], en[1]), (st[0], st[1])]
+    elif kind == "arc":
+        mi = floats(g, "mid")
+        if st and mi and en:
+            pts = _arc_points(tuple(st), tuple(mi), tuple(en), 5.0)
+        elif st and en and value(g, "angle") is not None:
+            # KiCad 5 : (start centre) (end point de départ) (angle degrés)
+            cx, cy = st
+            r = math.hypot(en[0] - cx, en[1] - cy)
+            a0 = math.atan2(en[1] - cy, en[0] - cx)
+            ang = math.radians(float(value(g, "angle")))
+            n = max(2, int(abs(ang) / math.radians(5)) + 1)
+            pts = [(cx + r * math.cos(a0 + ang * i / n), cy + r * math.sin(a0 + ang * i / n)) for i in range(n + 1)]
+    elif kind == "circle":
+        c = floats(g, "center") or st
+        if c and en:
+            r = math.hypot(en[0] - c[0], en[1] - c[1])
+            pts = [(c[0] + r * math.cos(2 * math.pi * i / 72), c[1] + r * math.sin(2 * math.pi * i / 72)) for i in range(73)]
+    elif kind in ("poly", "curve"):
+        node = child(g, "pts")
+        xy = [(float(p[1]), float(p[2])) for p in (node[1:] if node else []) if isinstance(p, list) and p[0] == "xy"]
+        if kind == "curve" and len(xy) == 4:
+            (ax, ay), (bx, by), (cx, cy), (dx, dy) = xy
+            xy = [((1 - t) ** 3 * ax + 3 * (1 - t) ** 2 * t * bx + 3 * (1 - t) * t ** 2 * cx + t ** 3 * dx,
+                   (1 - t) ** 3 * ay + 3 * (1 - t) ** 2 * t * by + 3 * (1 - t) * t ** 2 * cy + t ** 3 * dy)
+                  for t in (i / 24 for i in range(25))]
+        elif kind == "poly" and len(xy) >= 3:
+            xy = xy + [xy[0]]
+        pts = xy
+    pts = [tf(x, y) for x, y in pts]
+    return [(a[0], a[1], b[0], b[1]) for a, b in zip(pts, pts[1:])]
+
+
+def interieur_carte(edges, x0, y0, W, H, cell):
+    """Masque (H, W) des cases dont le centre est dans la carte, d'après le contour Edge.Cuts
+    (règle pair-impair : un point est dedans s'il croise le contour un nombre impair de fois en
+    allant vers la droite ; les découpes intérieures sont donc bien hors de la carte)."""
+    import numpy as np
+    cy = y0 + (np.arange(H) + 0.5) * cell
+    cx = x0 + (np.arange(W) + 0.5) * cell
+    parite = np.zeros((H, W), bool)
+    for xa, ya, xb, yb in edges:
+        if ya == yb:
+            continue
+        lo, hi = (ya, yb) if ya < yb else (yb, ya)
+        i0 = int(np.searchsorted(cy, lo, side="left"))
+        i1 = int(np.searchsorted(cy, hi, side="left"))     # lignes avec lo <= y < hi
+        if i1 <= i0:
+            continue
+        rows = cy[i0:i1]
+        xc = xa + (rows - ya) * (xb - xa) / (yb - ya)
+        # cases à gauche du croisement : on inverse leur parité
+        j = np.searchsorted(cx, xc, side="left")          # cx < xc pour les colonnes < j
+        cols = np.arange(W)[None, :] < j[:, None]
+        parite[i0:i1] ^= cols
+    return parite

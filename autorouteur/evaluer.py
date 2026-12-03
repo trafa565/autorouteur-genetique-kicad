@@ -50,6 +50,7 @@ def plateau(board):
         "nom": board.name,
         "couches": [l for l in board.copper_layers if sim.emplacement(l, board.copper_layers) is not None],
         "contour": board.outline,
+        "bords": [[round(v, 3) for v in s] for s in board.edges],
         "pads": [[round(p.x, 3), round(p.y, 3), round(p.w, 3), round(p.h, 3), round(p.angle, 1), p.shape,
                   "*" if len(p.layers) > 1 else p.layers[0] if p.layers else "F.Cu", round(p.corner, 3)]
                  for p in board.pads],
@@ -127,7 +128,7 @@ def modeles_essai(dossier):
 
 
 def essai_compatible(dossier):
-    """Faux pour un essai créé avec l'ancien format d'actions (pas fixes de 0,25 mm)."""
+    """Faux pour un essai créé avec un ancien format du réseau."""
     from .commun import format_essai
     return format_essai(dossier) in (None, sim.FORMAT_ACTIONS)
 

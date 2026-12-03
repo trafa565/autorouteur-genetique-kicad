@@ -53,6 +53,7 @@ def transformer_carte(board, k):
         p.angle = _transforme_angle(p.angle, k)
     for ko in b.keepouts:
         ko.polygon = [_transforme_point(x, y, k) for x, y in ko.polygon]
+    b.edges = [_transforme_point(xa, ya, k) + _transforme_point(xb, yb, k) for xa, ya, xb, yb in b.edges]
     if b.outline:
         x0, y0, x1, y1 = b.outline
         pts = [_transforme_point(x, y, k) for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
