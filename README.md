@@ -158,12 +158,17 @@ Plugins, puis rechargez les plugins.
 1. Cliquez sur le bouton : une petite fenêtre s'ouvre, toujours au premier plan.
 2. Elle propose par défaut le meilleur modèle trouvé (essais et bibliothèque), mais vous pouvez en
    choisir un autre ou ouvrir un fichier .pt.
-3. Sélectionnez une pastille, ou le dernier morceau de la piste que vous êtes en train de tracer.
-   L'IA dessine en gris (calque Dwgs.User) la suite de la piste jusqu'à la pastille la plus proche
-   de la même équipotentielle qui n'y est pas encore reliée. Elle trace avec l'épaisseur de votre
-   piste, ou celle de la classe d'équipotentielle pour une pastille.
-4. **Accepter** transforme la proposition en vraies pistes et vias (Ctrl+Z pour annuler).
-   **Effacer** la retire.
+3. Tracez votre piste : à chaque morceau posé (chaque clic de l'outil de routage), l'IA dessine la
+   suite jusqu'à la pastille la plus proche de la même équipotentielle qui n'y est pas encore
+   reliée (les plans de cuivre comptent comme des liaisons). Vous pouvez aussi sélectionner une
+   pastille ou le bout d'une piste. La proposition est tracée à l'épaisseur de votre piste (ou de
+   la classe d'équipotentielle), sur un calque de dessin bien visible : jaune (Eco2.User) par
+   défaut, au choix dans la fenêtre.
+4. **Espace** (touche au choix) ou **Accepter** transforme la proposition en vraies pistes et vias
+   (Ctrl+Z pour annuler). La touche n'est prise que si une proposition complète attend et que
+   KiCad est au premier plan ; sinon elle garde son rôle habituel. **Effacer** retire la proposition.
+5. Les cases à cocher règlent quand l'IA propose : pendant le tracé, à la sélection, ou seulement
+   au bouton **Proposer**.
 
 Le calcul se fait sur le processeur par défaut (0,2 à 3 s par piste). La case « Carte graphique » est
 plus rapide, mais à éviter pendant un entraînement. En cas de problème, voir `kicad_ia.log` dans le

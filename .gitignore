@@ -18,3 +18,5 @@ cartes/
 bibliotheque/
 kicad_ia.log
 kicad_plugin/fr.autorouteur.ia/config.json
+kicad_ia.json
+kicad_ia_dessins.json

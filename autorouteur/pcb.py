@@ -113,6 +113,7 @@ class Board:
     keepouts: list = field(default_factory=list)
     outline: tuple = None          # (xmin, ymin, xmax, ymax) du contour Edge.Cuts
     edges: list = field(default_factory=list)   # contour Edge.Cuts en segments (x1, y1, x2, y2)
+    zones: list = field(default_factory=list)   # plans de cuivre : (net, couches, contour [(x, y)...])
     edge_clearance: float = None   # isolement cuivre / bord de carte (None : celui des pistes)
     clearance: float = DEFAULT_CLEARANCE
     arc_count: int = 0
@@ -344,6 +345,16 @@ def from_tree(root, name="carte"):
     for z in children(root, "zone"):
         ko = child(z, "keepout")
         if ko is None:
+            # Plan de cuivre : gardé pour savoir ce qu'il relie déjà (plugin KiCad)
+            net = _net_of(z, name_to_num)
+            lnode = child(z, "layers") or child(z, "layer")
+            poly = child(z, "polygon")
+            pts = child(poly, "pts") if poly else None
+            if net and lnode and pts:
+                xy = [(float(p[1]), float(p[2])) for p in pts[1:] if isinstance(p, list) and p[0] == "xy"]
+                zl = _expand_layers(lnode[1:], copper)
+                if len(xy) >= 3 and zl:
+                    board.zones.append((net, zl, xy))
             continue
         tracks = any(isinstance(k, list) and k[0] == "tracks" and k[1] == "not_allowed" for k in ko[1:])
         vias = any(isinstance(k, list) and k[0] == "vias" and k[1] == "not_allowed" for k in ko[1:])

@@ -1,13 +1,14 @@
-"""Fenêtre « Autorouteur IA » pour KiCad 10 : propose en grisé la piste à router.
+"""Fenêtre « Autorouteur IA » pour KiCad 10 : propose la piste à router, en couleur.
 
 Lancée par le plugin KiCad (dossier kicad_plugin), elle se connecte à l'éditeur de PCB ouvert
 par l'API de KiCad (kicad-python). Utilisation :
-1. sélectionnez une pastille, ou le dernier morceau de la piste que vous êtes en train de tracer ;
+1. tracez une piste (chaque morceau posé déclenche une proposition), ou sélectionnez une
+   pastille ou le dernier morceau d'une piste ;
 2. l'IA propose la suite de la piste jusqu'à la pastille la plus proche de la même
-   équipotentielle qui n'y est pas encore reliée. La proposition est dessinée en gris
-   (calque Dwgs.User), à l'épaisseur de la piste ;
-3. « Accepter » la transforme en vraies pistes (et vias), « Effacer » la retire.
-Avec « Proposer à chaque sélection », la proposition se met à jour toute seule.
+   équipotentielle qui n'y est pas encore reliée. La proposition est dessinée sur un calque de
+   dessin bien visible (Eco2.User par défaut, au choix), à l'épaisseur de la piste ;
+3. la touche choisie (Espace par défaut) ou « Accepter » la transforme en vraies pistes et vias,
+   « Effacer » la retire. Chaque déclenchement automatique peut être décoché.
 
 Peut aussi se lancer à la main, KiCad ouvert avec l'API activée :
     .venv\\Scripts\\python -m autorouteur.kicad_ia
@@ -30,6 +31,7 @@ PROJET = os.path.dirname(ICI)
 PORT_UNIQUE = 8766          # une seule fenêtre : un 2e lancement la ramène simplement devant
 NM = 1e6                    # nanomètres par mm (unité de l'API KiCad)
 JOURNAL = os.path.join(PROJET, "kicad_ia.log")
+RAMENER = threading.Event()  # un 2e lancement demande de ramener la fenêtre devant
 
 
 def log(*a):
@@ -65,8 +67,10 @@ class Pont:
         from kipy import KiCad
         self.kicad = KiCad(client_name="autorouteur-ia")
         self.board = self.kicad.get_board()
-        self.fantomes = []        # éléments gris de la proposition en cours
-        self.derniere = None      # dernière proposition (pour « Accepter »)
+        self.fantomes = []        # éléments dessinés de la proposition en cours
+        # Tous les dessins de proposition déjà créés : un Ctrl+Z dans KiCad peut en faire
+        # réapparaître un (même identifiant) ; on les retire alors (voir nettoyer)
+        self.tous_fantomes = set(lire_fantomes())
 
     def texte(self):
         return self.board.get_as_string()
@@ -113,17 +117,39 @@ class Pont:
                 log("effacer :", e)
         self.fantomes = []
 
-    def dessiner(self, chemin, largeur, via_mm):
-        """Proposition en gris : segments sur Dwgs.User à l'épaisseur de la piste, cercles aux vias."""
+    def pistes(self):
+        """{identifiant: piste} des pistes droites de la carte (les arcs ne servent pas de départ)."""
+        from kipy.board_types import Track
+        return {it.id.value: it for it in self.board.get_tracks() if isinstance(it, Track)}
+
+    def nettoyer(self):
+        """Retire les anciens dessins de proposition revenus sur la carte (annulation dans KiCad)."""
+        if not self.tous_fantomes:
+            return
+        actuels = {it.id.value for it in self.fantomes}
+        revenus = [s for s in self.board.get_shapes() if s.id.value in self.tous_fantomes and s.id.value not in actuels]
+        if revenus:
+            self.board.remove_items(revenus)
+
+    def dessiner(self, chemin, largeur, via_mm, calque="Eco2.User"):
+        """Proposition sur un calque de dessin (couleur selon le thème) : segments à l'épaisseur
+        de la piste, cercles aux vias. Le calque est rendu visible s'il ne l'était pas."""
         from kipy.board_types import BoardCircle, BoardSegment
         from kipy.geometry import Vector2
-        from kipy.proto.board.board_types_pb2 import BoardLayer
+        from kipy.util.board_layer import layer_from_canonical_name
+        couche = layer_from_canonical_name(calque)
+        try:
+            visibles = list(self.board.get_visible_layers())
+            if couche not in visibles:
+                self.board.set_visible_layers(visibles + [couche])
+        except Exception as e:  # noqa: BLE001
+            log("calque visible :", e)
         self.effacer()
         items = []
         for a, b in zip(chemin, chemin[1:]):
             if a[2] != b[2]:
                 c = BoardCircle()
-                c.layer = BoardLayer.BL_Dwgs_User
+                c.layer = couche
                 c.center = Vector2.from_xy(round(b[0] * NM), round(b[1] * NM))
                 c.radius_point = Vector2.from_xy(round((b[0] + via_mm / 2) * NM), round(b[1] * NM))
                 c.attributes.stroke.width = round(0.1 * NM)
@@ -132,13 +158,15 @@ class Pont:
             if abs(a[0] - b[0]) < 1e-6 and abs(a[1] - b[1]) < 1e-6:
                 continue
             s = BoardSegment()
-            s.layer = BoardLayer.BL_Dwgs_User
+            s.layer = couche
             s.start = Vector2.from_xy(round(a[0] * NM), round(a[1] * NM))
             s.end = Vector2.from_xy(round(b[0] * NM), round(b[1] * NM))
             s.attributes.stroke.width = round(largeur * NM)
             items.append(s)
         if items:
             self.fantomes = list(self.board.create_items(items))
+            self.tous_fantomes.update(it.id.value for it in self.fantomes)
+            ecrire_fantomes(self.tous_fantomes)
 
     def accepter(self, chemin, largeur, net_nom, via_mm, percage_mm):
         """Remplace la proposition grise par de vraies pistes et vias (une seule annulation)."""
@@ -166,14 +194,110 @@ class Pont:
             t.layer = layer_from_canonical_name(a[2])
             t.net = net
             items.append(t)
+        # Le dessin est retiré à part : un Ctrl+Z n'annule ainsi que les pistes ajoutées
+        self.effacer()
         commit = self.board.begin_commit()
         try:
-            self.effacer()
-            self.board.create_items(items)
+            crees = self.board.create_items(items)
         except Exception:
             self.board.drop_commit(commit)
             raise
         self.board.push_commit(commit, "Piste proposée par l'IA")
+        return [it.id.value for it in crees]
+
+
+# Calques de dessin proposés pour la proposition (la couleur dépend du thème de KiCad)
+CALQUES = [("Jaune (Eco2.User)", "Eco2.User"), ("Vert (Eco1.User)", "Eco1.User"), ("Bleu (Cmts.User)", "Cmts.User"),
+           ("Gris (Dwgs.User)", "Dwgs.User"), ("User.1", "User.1"), ("User.2", "User.2")]
+# Touches possibles pour accepter (codes de touche Windows)
+TOUCHES = [("Espace", 0x20), ("Tab", 0x09), ("²", 0xDE), ("Inser", 0x2D), ("F9", 0x78), ("F10", 0x79),
+           ("F11", 0x7A), ("F12", 0x7B), ("aucune", 0)]
+REGLAGES = os.path.join(PROJET, "kicad_ia.json")
+FANTOMES = os.path.join(PROJET, "kicad_ia_dessins.json")
+
+
+def lire_fantomes():
+    try:
+        with open(FANTOMES, encoding="utf-8") as f:
+            return json.load(f)[-2000:]
+    except (OSError, ValueError):
+        return []
+
+
+def ecrire_fantomes(ids):
+    try:
+        with open(FANTOMES, "w", encoding="utf-8") as f:
+            json.dump(sorted(ids)[-2000:], f)
+    except OSError as e:
+        log("dessins :", e)
+
+
+def lire_reglages():
+    d = {"calque": "Eco2.User", "touche": "Espace", "auto_selection": True, "auto_trace": True, "gpu": False}
+    try:
+        with open(REGLAGES, encoding="utf-8") as f:
+            d.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return d
+
+
+class ToucheGlobale:
+    """Surveille une touche dans tout Windows (crochet clavier), pour accepter la proposition
+    alors que c'est la fenêtre de KiCad qui a le clavier. La touche n'est « prise » (KiCad ne la
+    reçoit pas) que si une proposition attend et que KiCad ou cette fenêtre est au premier plan ;
+    sinon elle passe normalement."""
+
+    def __init__(self, quand_appuyee, doit_prendre):
+        self.vk = 0
+        self.quand_appuyee = quand_appuyee
+        self.doit_prendre = doit_prendre
+        if sys.platform == "win32":
+            threading.Thread(target=self._boucle, daemon=True).start()
+
+    def _boucle(self):
+        import ctypes
+        from ctypes import wintypes
+        u32, k32 = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("kernel32")
+
+        class KBD(ctypes.Structure):
+            _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
+                        ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+        LRESULT = ctypes.c_ssize_t
+        PROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        u32.SetWindowsHookExW.argtypes = (ctypes.c_int, PROC, wintypes.HINSTANCE, wintypes.DWORD)
+        u32.SetWindowsHookExW.restype = wintypes.HHOOK
+        u32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        u32.CallNextHookEx.restype = LRESULT
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        k32.GetModuleHandleW.restype = wintypes.HMODULE
+
+        def titre_premier_plan():
+            buf = ctypes.create_unicode_buffer(300)
+            u32.GetWindowTextW(u32.GetForegroundWindow(), buf, 300)
+            return buf.value
+
+        def proc(code, wparam, lparam):
+            try:
+                if code == 0 and wparam in (0x100, 0x104) and self.vk:      # WM_KEYDOWN, WM_SYSKEYDOWN
+                    k = ctypes.cast(lparam, ctypes.POINTER(KBD)).contents
+                    if k.vkCode == self.vk:
+                        t = titre_premier_plan()
+                        if any(m in t for m in ("Éditeur de PCB", "PCB Editor", "Autorouteur IA")) and self.doit_prendre():
+                            self.quand_appuyee()
+                            return 1
+            except Exception as e:  # noqa: BLE001
+                log("touche :", e)
+            return u32.CallNextHookEx(None, code, wparam, lparam)
+        self._proc = PROC(proc)          # gardé : sinon Python le libère
+        if not u32.SetWindowsHookExW(13, self._proc, k32.GetModuleHandleW(None), 0):   # WH_KEYBOARD_LL
+            log("crochet clavier impossible :", ctypes.get_last_error())
+            return
+        msg = wintypes.MSG()
+        while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u32.TranslateMessage(ctypes.byref(msg))
+            u32.DispatchMessageW(ctypes.byref(msg))
 
 
 class Fenetre:
@@ -188,6 +312,11 @@ class Fenetre:
         self.occupe = False
         self.derniere_sel = None
         self.resultat = None
+        self.pistes_connues = None       # identifiants des pistes déjà vues (détection du tracé)
+        self.retours = queue.Queue()     # résultats des fils de calcul, traités par la fenêtre
+        self.touche_appuyee = threading.Event()
+        self.tours = 0
+        R = lire_reglages()
 
         f = ttk.Frame(racine, padding=8)
         f.grid()
@@ -198,21 +327,40 @@ class Fenetre:
         self.c_modele.grid(row=0, column=1, columnspan=2, sticky="we")
         self.c_modele.bind("<<ComboboxSelected>>", lambda e: self.charger_modele())
         ttk.Button(f, text="Fichier...", command=self.parcourir).grid(row=0, column=3, padx=(4, 0))
-        self.v_gpu = tk.BooleanVar(value=False)
+
+        ttk.Label(f, text="Couleur").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.v_calque = tk.StringVar(value=next((l for l, c in CALQUES if c == R["calque"]), CALQUES[0][0]))
+        c = ttk.Combobox(f, textvariable=self.v_calque, values=[l for l, _ in CALQUES], width=20, state="readonly")
+        c.grid(row=1, column=1, sticky="w", pady=(4, 0))
+        c.bind("<<ComboboxSelected>>", lambda e: self.sauver_reglages())
+        ttk.Label(f, text="Accepter avec").grid(row=1, column=2, sticky="e", pady=(4, 0))
+        self.v_touche = tk.StringVar(value=R["touche"] if R["touche"] in [t for t, _ in TOUCHES] else "Espace")
+        c = ttk.Combobox(f, textvariable=self.v_touche, values=[t for t, _ in TOUCHES], width=8, state="readonly")
+        c.grid(row=1, column=3, sticky="w", pady=(4, 0))
+        c.bind("<<ComboboxSelected>>", lambda e: self.sauver_reglages())
+
+        self.v_trace = tk.BooleanVar(value=R["auto_trace"])
+        ttk.Checkbutton(f, text="Proposer pendant que je trace une piste (à chaque nouveau morceau)",
+                        variable=self.v_trace, command=self.sauver_reglages).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.v_auto = tk.BooleanVar(value=R["auto_selection"])
+        ttk.Checkbutton(f, text="Proposer à chaque sélection (pastille ou bout de piste)", variable=self.v_auto,
+                        command=self.sauver_reglages).grid(row=3, column=0, columnspan=4, sticky="w")
+        self.v_gpu = tk.BooleanVar(value=R["gpu"])
         ttk.Checkbutton(f, text="Carte graphique (plus rapide, à éviter pendant un entraînement)", variable=self.v_gpu,
-                        command=self.charger_modele).grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        self.v_auto = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f, text="Proposer à chaque sélection (pastille ou bout de piste)", variable=self.v_auto
-                        ).grid(row=2, column=0, columnspan=4, sticky="w")
+                        command=lambda: (self.sauver_reglages(), self.charger_modele())).grid(row=4, column=0, columnspan=4, sticky="w")
         b = ttk.Frame(f)
-        b.grid(row=3, column=0, columnspan=4, pady=6, sticky="we")
+        b.grid(row=5, column=0, columnspan=4, pady=6, sticky="we")
         ttk.Button(b, text="Proposer", command=self.proposer).pack(side="left")
         ttk.Button(b, text="Accepter", command=self.accepter).pack(side="left", padx=4)
         ttk.Button(b, text="Effacer", command=self.effacer).pack(side="left")
         self.v_etat = tk.StringVar(value="")
-        ttk.Label(f, textvariable=self.v_etat, wraplength=420, justify="left").grid(row=4, column=0, columnspan=4, sticky="w")
+        ttk.Label(f, textvariable=self.v_etat, wraplength=440, justify="left").grid(row=6, column=0, columnspan=4, sticky="w")
         racine.protocol("WM_DELETE_WINDOW", self.fermer)
 
+        # La touche n'accepte qu'une proposition complète (arrivée sur la pastille)
+        self.touche = ToucheGlobale(self.touche_appuyee.set,
+                                    lambda: bool(self.resultat and self.resultat["arrive"]) and not self.occupe)
+        self.appliquer_touche()
         threading.Thread(target=self._travail, daemon=True).start()
         self.connecter()
         if self.modeles:
@@ -220,6 +368,40 @@ class Fenetre:
         else:
             self.etat("Aucun modèle compatible pour l'instant : il en apparaît un à la 1re évaluation d'un essai.")
         self.r.after(400, self.surveiller)
+        self.r.after(50, self.depiler)
+
+    def depiler(self):
+        """Toutes les 50 ms, dans le fil de la fenêtre : résultats des calculs et appui sur la touche
+        (Tkinter ne doit être touché que depuis ce fil)."""
+        try:
+            while True:
+                fin, r = self.retours.get_nowait()
+                fin(r)
+        except queue.Empty:
+            pass
+        if self.touche_appuyee.is_set():
+            self.touche_appuyee.clear()
+            self.accepter()
+        if RAMENER.is_set():
+            RAMENER.clear()
+            self.r.deiconify(); self.r.lift(); self.r.focus_force()
+        self.r.after(50, self.depiler)
+
+    def calque(self):
+        return next((c for l, c in CALQUES if l == self.v_calque.get()), "Eco2.User")
+
+    def appliquer_touche(self):
+        self.touche.vk = dict(TOUCHES).get(self.v_touche.get(), 0)
+
+    def sauver_reglages(self):
+        self.appliquer_touche()
+        d = {"calque": self.calque(), "touche": self.v_touche.get(), "auto_selection": self.v_auto.get(),
+             "auto_trace": self.v_trace.get(), "gpu": self.v_gpu.get()}
+        try:
+            with open(REGLAGES, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+        except OSError as e:
+            log("réglages :", e)
 
     # ------------------------------------------------------------------ outils
     def etat(self, texte):
@@ -257,7 +439,7 @@ class Fenetre:
             except Exception as e:  # noqa: BLE001
                 log(traceback.format_exc())
                 r = e
-            self.r.after(0, fin, r)
+            self.retours.put((fin, r))
 
     def lancer(self, f, fin):
         self.occupe = True
@@ -289,21 +471,42 @@ class Fenetre:
         self.lancer(f, fin)
 
     def surveiller(self):
-        """Toutes les 0,4 s : si la sélection a changé et le mode automatique est coché, propose."""
+        """Toutes les 0,4 s :
+        - pendant le tracé : un nouveau morceau de piste apparaît (KiCad l'ajoute à chaque clic
+          de l'outil de routage) -> on propose la suite depuis son bout libre ;
+        - sélection : une pastille ou une piste vient d'être sélectionnée -> on propose.
+        Si KiCad est occupé (outil en cours), il refuse la requête : on réessaie au tour suivant."""
         try:
-            if self.v_auto.get() and self.pont and self.proposeur and not self.occupe:
-                sel = self.pont.selection()
-                cle = tuple(sorted(str(it.id.value) for it in sel))
-                if sel and cle != self.derniere_sel:
-                    self.derniere_sel = cle
-                    self.proposer(sel)
-                elif not sel:
-                    self.derniere_sel = None
+            if self.pont and self.proposeur and not self.occupe:
+                if self.v_trace.get():
+                    pistes = self.pont.pistes()
+                    if self.pistes_connues is None:
+                        self.pistes_connues = set(pistes)
+                    nouvelles = [p for k, p in pistes.items() if k not in self.pistes_connues]
+                    self.pistes_connues = set(pistes)
+                    if nouvelles:
+                        self.derniere_sel = None
+                        self.proposer(nouvelles[::-1], pendant_trace=True)
+                        self.r.after(400, self.surveiller)
+                        return
+                else:
+                    self.pistes_connues = None
+                if self.v_auto.get():
+                    sel = self.pont.selection()
+                    cle = tuple(sorted(str(it.id.value) for it in sel))
+                    if sel and cle != self.derniere_sel:
+                        self.derniere_sel = cle
+                        self.proposer(sel)
+                    elif not sel:
+                        self.derniere_sel = None
+            self.tours += 1
+            if self.pont and not self.occupe and self.tours % 5 == 0:
+                self.pont.nettoyer()
         except Exception as e:  # noqa: BLE001 : KiCad fermé ou occupé
             log("surveiller :", e)
         self.r.after(400, self.surveiller)
 
-    def proposer(self, sel=None):
+    def proposer(self, sel=None, pendant_trace=False):
         if not self.pont:
             self.connecter()
             if not self.pont:
@@ -311,7 +514,8 @@ class Fenetre:
         if not self.proposeur:
             self.etat("Choisissez d'abord un modèle.")
             return
-        pont, prop = self.pont, self.proposeur
+        pont, prop, calque = self.pont, self.proposeur, self.calque()
+        self.resultat = None        # l'ancienne proposition n'est plus valable
         self.etat("Calcul de la proposition...")
 
         def f():
@@ -327,14 +531,30 @@ class Fenetre:
             noms = {v: k for k, v in board.nets.items()}
             net = noms.get(it.net.name)
             largeur = None
+
+            def segment_de(t):
+                c = canonical_name(t.layer)
+                ext = {(round(t.start.x / NM, 4), round(t.start.y / NM, 4)), (round(t.end.x / NM, 4), round(t.end.y / NM, 4))}
+                return next((s for s in board.segments if s.layer == c and
+                             {(round(s.x1, 4), round(s.y1, 4)), (round(s.x2, 4), round(s.y2, 4))} == ext), None)
             if isinstance(it, Track):
+                # Parmi les morceaux donnés, celui qui a un bout libre : c'est là que la piste continue
+                x = None
+                for t in [t for t in items if isinstance(t, Track)]:
+                    seg = segment_de(t)
+                    bout = P.bout_libre(board, seg, strict=True) if seg else None
+                    if bout:
+                        it, (x, y) = t, bout
+                        break
+                if x is None and pendant_trace:
+                    pont.effacer()
+                    return "Piste terminée (aucun bout libre) : pas de proposition."
+                if x is None:
+                    seg = segment_de(it)
+                    x, y = P.bout_libre(board, seg) if seg else (it.end.x / NM, it.end.y / NM)
                 largeur = it.width / NM
                 couche = canonical_name(it.layer)
-                xa, ya, xb, yb = it.start.x / NM, it.start.y / NM, it.end.x / NM, it.end.y / NM
-                seg = next((s for s in board.segments if s.layer == couche and
-                            {(round(s.x1, 4), round(s.y1, 4)), (round(s.x2, 4), round(s.y2, 4))} ==
-                            {(round(xa, 4), round(ya, 4)), (round(xb, 4), round(yb, 4))}), None)
-                x, y = P.bout_libre(board, seg) if seg else (xb, yb)
+                net = noms.get(it.net.name)
             else:
                 x, y = it.position.x / NM, it.position.y / NM
                 couche = pont.couche_active()
@@ -347,7 +567,7 @@ class Fenetre:
             r = prop.proposer(board, {"x": x, "y": y, "couche": couche, "net": net}, largeur=largeur, via=via)
             if "erreur" in r:
                 return r["erreur"]
-            pont.dessiner(r["chemin"], r["largeur"], via[0])
+            pont.dessiner(r["chemin"], r["largeur"], via[0], calque)
             r.update(net_nom=it.net.name, via=via)
             return r
 
@@ -358,8 +578,8 @@ class Fenetre:
                 self.etat(r)
             else:
                 self.resultat = r
-                self.etat(f"Proposition en gris ({r['duree_ms']} ms, piste de {r['largeur']:g} mm) : "
-                          + ("elle arrive sur la pastille. « Accepter » pour la garder."
+                self.etat(f"Proposition affichée ({r['duree_ms']} ms, piste de {r['largeur']:g} mm) : "
+                          + (f"elle arrive sur la pastille. {self.v_touche.get()} ou « Accepter » pour la garder."
                              if r["arrive"] else "elle n'arrive pas jusqu'à la pastille (début de chemin seulement)."))
         self.lancer(f, fin)
 
@@ -369,14 +589,19 @@ class Fenetre:
             self.etat("Pas de proposition à accepter.")
             return
         pont = self.pont
+        self.resultat = None
 
         def f():
-            pont.accepter(r["chemin"], r["largeur"], r["net_nom"], r["via"][0], r["via"][1])
-            return "Piste ajoutée (Ctrl+Z dans KiCad pour l'annuler)."
+            return pont.accepter(r["chemin"], r["largeur"], r["net_nom"], r["via"][0], r["via"][1])
 
-        def fin(m):
-            self.resultat = None
-            self.etat(str(m) if not isinstance(m, Exception) else f"Erreur : {m}")
+        def fin(ids):
+            if isinstance(ids, Exception):
+                self.resultat = r           # on pourra réessayer (KiCad était peut-être occupé)
+                self.etat(f"Erreur : {ids}. Terminez l'outil en cours dans KiCad (Échap), puis réessayez.")
+                return
+            if self.pistes_connues is not None:
+                self.pistes_connues.update(ids)     # nos propres pistes ne relancent pas de proposition
+            self.etat("Piste ajoutée (Ctrl+Z dans KiCad pour l'annuler).")
         self.lancer(f, fin)
 
     def effacer(self):
@@ -410,7 +635,7 @@ def instance_unique(racine):
         while True:
             c, _ = s.accept()
             c.close()
-            racine.after(0, lambda: (racine.deiconify(), racine.lift(), racine.focus_force()))
+            RAMENER.set()           # traité par Fenetre.depiler, dans le fil de la fenêtre
     threading.Thread(target=ecouter, daemon=True).start()
     return True
 

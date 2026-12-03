@@ -95,12 +95,18 @@ def _pad_contient(p, x, y, marge=TOL):
 
 
 def groupes_connectes(board, net):
-    """Regroupe le cuivre d'une équipotentielle (pistes, vias, pastilles) en morceaux reliés.
-    Renvoie (groupe de chaque objet, objets) ; un objet = ("seg"|"via"|"pad", objet)."""
+    """Regroupe le cuivre d'une équipotentielle (pistes, vias, pastilles, plans de cuivre) en
+    morceaux reliés. Renvoie (groupe de chaque objet, objets) ; un objet = (genre, objet) avec
+    genre "seg", "via", "pad" ou "zone".
+
+    Pour aller vite sur les grosses équipotentielles (masse...), chaque objet est rangé dans
+    les cases de 1 mm qu'il occupe : un point n'est comparé qu'aux objets de sa case."""
+    from matplotlib.path import Path as MplPath
     objets = [("seg", s) for s in board.segments if s.net == net] + \
              [("via", v) for v in board.vias if v.net == net] + \
              [("pad", p) for p in board.pads if p.net == net]
-    parent = list(range(len(objets)))
+    zones = [(couches, MplPath(poly)) for n, couches, poly in getattr(board, "zones", []) if n == net]
+    parent = list(range(len(objets) + len(zones)))
 
     def racine(i):
         while parent[i] != i:
@@ -129,11 +135,28 @@ def groupes_connectes(board, net):
             return False
         return min(math.hypot(x - it.x1, y - it.y1), math.hypot(x - it.x2, y - it.y2)) <= TOL
 
+    def boite(o):
+        k, it = o
+        if k == "seg":
+            return min(it.x1, it.x2), min(it.y1, it.y2), max(it.x1, it.x2), max(it.y1, it.y2)
+        r = it.size / 2 if k == "via" else math.hypot(it.w, it.h) / 2
+        return it.x - r, it.y - r, it.x + r, it.y + r
+
+    cases = {}
+    for i, o in enumerate(objets):
+        x0, y0, x1, y1 = boite(o)
+        for cx in range(math.floor(x0 - TOL), math.floor(x1 + TOL) + 1):
+            for cy in range(math.floor(y0 - TOL), math.floor(y1 + TOL) + 1):
+                cases.setdefault((cx, cy), []).append(i)
     for i, oi in enumerate(objets):
         for x, y, c in points(oi):
-            for j, oj in enumerate(objets):
-                if j != i and touche(oj, x, y, c):
+            for j in cases.get((math.floor(x), math.floor(y)), ()):
+                if j != i and touche(objets[j], x, y, c):
                     unir(i, j)
+            # Un plan de cuivre relie tout ce qui tombe dedans sur sa couche
+            for z, (couches, chemin) in enumerate(zones):
+                if c & set(couches) and chemin.contains_point((x, y)):
+                    unir(i, len(objets) + z)
     return [racine(i) for i in range(len(objets))], objets
 
 
@@ -163,8 +186,9 @@ def cible_la_plus_proche(board, depart):
     return None if meilleur is None else meilleur[1:]
 
 
-def bout_libre(board, seg):
-    """Extrémité d'une piste qui n'est reliée à rien d'autre (là où l'on continue le routage)."""
+def bout_libre(board, seg, strict=False):
+    """Extrémité d'une piste qui n'est reliée à rien d'autre (là où l'on continue le routage).
+    Si les deux bouts sont reliés : la fin de la piste, ou None avec strict=True."""
     def libre(x, y):
         for s in board.segments:
             if s is not seg and s.net == seg.net and s.layer == seg.layer and \
@@ -181,7 +205,7 @@ def bout_libre(board, seg):
         return seg.x2, seg.y2
     if libre(seg.x1, seg.y1):
         return seg.x1, seg.y1
-    return seg.x2, seg.y2
+    return None if strict else (seg.x2, seg.y2)
 
 
 def largeur_par_defaut(board, net):

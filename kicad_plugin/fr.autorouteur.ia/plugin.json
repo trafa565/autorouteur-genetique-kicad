@@ -2,7 +2,7 @@
   "$schema": "https://go.kicad.org/api/schemas/v1",
   "identifier": "fr.autorouteur.ia",
   "name": "Autorouteur IA",
-  "description": "Propose en gris la piste à router avec un modèle entraîné par l'autorouteur génétique.",
+  "description": "Propose la piste à router pendant que vous tracez avec un modèle entraîné par l'autorouteur génétique.",
   "runtime": {"type": "python", "min_version": "3.10"},
   "actions": [{
     "identifier": "ouvrir",

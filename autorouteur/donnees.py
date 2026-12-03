@@ -54,6 +54,7 @@ def transformer_carte(board, k):
     for ko in b.keepouts:
         ko.polygon = [_transforme_point(x, y, k) for x, y in ko.polygon]
     b.edges = [_transforme_point(xa, ya, k) + _transforme_point(xb, yb, k) for xa, ya, xb, yb in b.edges]
+    b.zones = [(n, l, [_transforme_point(x, y, k) for x, y in poly]) for n, l, poly in b.zones]
     if b.outline:
         x0, y0, x1, y1 = b.outline
         pts = [_transforme_point(x, y, k) for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
