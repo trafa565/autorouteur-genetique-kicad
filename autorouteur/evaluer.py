@@ -81,22 +81,104 @@ def comparer(modele, dossier_donnees="donnees", carte_evaluation="auto", longueu
             "plateau": plateau(board), "exercices": liste}
 
 
-def comparer_essai(dossier, dossier_donnees="donnees", device=None):
-    """Comme `comparer`, avec les réglages de l'essai et un cache (recalculé si le modèle change)."""
-    modele = chemin_modele(dossier)
-    if not os.path.exists(modele):
+def sauvegarde_en_cours(dossier):
+    """Fichier de reprise de l'essai (population.pt ou imitation.pt), ou None."""
+    for nom in ("population.pt", "imitation.pt"):
+        p = os.path.join(dossier, nom)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def modele_actuel(dossier):
+    """Le dernier réseau de l'essai, même jamais évalué : le meilleur de la dernière génération
+    (génétique) ou le réseau en cours d'apprentissage (imitation). Écrit modele_actuel.pt
+    (recréé si la sauvegarde de l'essai est plus récente) et renvoie son chemin, ou None."""
+    src = sauvegarde_en_cours(dossier)
+    if src is None:
         return None
-    cache = os.path.join(dossier, "apercu_evaluation.json")
-    if os.path.exists(cache) and os.path.getmtime(cache) >= os.path.getmtime(modele):
-        with open(cache, encoding="utf-8") as f:
-            return json.load(f)
+    dest = os.path.join(dossier, "modele_actuel.pt")
+    if os.path.exists(dest) and os.path.getmtime(dest) >= os.path.getmtime(src):
+        return dest
+    data = torch.load(src, map_location="cpu")
+    genes = data["pop"][0] if "pop" in data else data["genes"]
+    sim.set_vision(data.get("vision", "3vues"))
+    etat = {}
+    p = os.path.join(dossier, "etat.json")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            etat = json.load(f)
+    infos = {"mode": lire_essai(dossier).get("mode", "?")}
+    if "generation" in etat:
+        infos["generation"] = etat["generation"]
+    if "iteration" in etat:
+        infos["iteration"] = etat["iteration"]
+    donnees.sauver_modele(dest, genes, **infos)
+    return dest
+
+
+def modeles_essai(dossier):
+    """Modèles visibles d'un essai : {"meilleur": chemin ou None, "actuel": True/False}."""
+    m = chemin_modele(dossier)
+    return {"meilleur": os.path.exists(m), "actuel": sauvegarde_en_cours(dossier) is not None}
+
+
+def comparer_essai(dossier, dossier_donnees="donnees", device=None, modele="auto", carte=None):
+    """Comme `comparer`, avec les réglages de l'essai et un cache (recalculé si le modèle change).
+
+    modele : « meilleur » (meilleur_modele.pt), « actuel » (dernier réseau, voir modele_actuel)
+    ou « auto » (le meilleur s'il existe, sinon l'actuel). carte : carte à afficher (par défaut
+    la carte d'évaluation de l'essai, jamais vue à l'entraînement)."""
+    if modele == "auto":
+        modele = "meilleur" if os.path.exists(chemin_modele(dossier)) else "actuel"
+    if modele == "meilleur":
+        chemin = chemin_modele(dossier)
+        if not os.path.exists(chemin):
+            return None
+    elif modele == "actuel":
+        chemin = modele_actuel(dossier)
+        if chemin is None:
+            return None
+    else:
+        raise ValueError(f"modèle inconnu : {modele}")
     cfg = lire_essai(dossier).get("config", {})
-    res = comparer(modele, dossier_donnees, cfg.get("carte_evaluation", "auto"), cfg.get("longueur_max_mm", 30.0), device)
-    res["infos"] = {k: v for k, v in res["infos"].items() if isinstance(v, (int, float, str, bool, type(None)))}
-    with open(cache + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(res, f)
-    os.replace(cache + ".tmp", cache)
+    carte_essai = cfg.get("carte_evaluation", "auto")
+    carte = carte or carte_essai
+    nom_cache = "apercu_evaluation.json" if (modele, carte) == ("meilleur", carte_essai) else \
+        f"apercu_{modele}_{''.join(c if c.isalnum() or c in '-_' else '_' for c in carte)}.json"
+    cache = os.path.join(dossier, nom_cache)
+    if os.path.exists(cache) and os.path.getmtime(cache) >= os.path.getmtime(chemin):
+        with open(cache, encoding="utf-8") as f:
+            res = json.load(f)
+    else:
+        res = comparer(chemin, dossier_donnees, carte, cfg.get("longueur_max_mm", 30.0), device)
+        res["infos"] = {k: v for k, v in res["infos"].items() if isinstance(v, (int, float, str, bool, type(None)))}
+        with open(cache + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(res, f)
+        os.replace(cache + ".tmp", cache)
+    res["modele"] = modele
+    # Une carte autre que celle d'évaluation de l'essai a servi à l'entraînement
+    reelle = carte_evaluation_essai(dossier)
+    res["carte_vue"] = reelle is not None and res["carte"] != reelle
     return res
+
+
+def carte_evaluation_essai(dossier):
+    """Nom de la carte d'évaluation réellement utilisée par l'essai (lu dans mesures.jsonl si
+    elle était « auto »), ou None si on ne la connaît pas encore."""
+    carte = lire_essai(dossier).get("config", {}).get("carte_evaluation", "auto")
+    if carte != "auto":
+        return carte
+    p = os.path.join(dossier, "mesures.jsonl")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            for ligne in f:
+                if '"reference"' in ligne:
+                    try:
+                        return json.loads(ligne).get("carte_evaluation")
+                    except ValueError:
+                        pass
+    return None
 
 
 def main(argv=None):

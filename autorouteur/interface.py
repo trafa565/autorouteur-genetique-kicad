@@ -164,12 +164,33 @@ def _f(v, typ=float):
     return typ(v)
 
 
-def construire_etapes(p, essais, donnees):
+def modele_de_depart(depart, essais, biblio):
+    """« essai:NOM » (meilleur modèle d'un essai), « biblio:NOM » (bibliothèque) ou NOM d'essai.
+    Renvoie (chemin du .pt, vision du modèle)."""
+    import torch
+    if depart.startswith("biblio:"):
+        chemin = biblio.chemin(depart[len("biblio:"):])
+    else:
+        nom = depart[len("essai:"):] if depart.startswith("essai:") else depart
+        if not NOM_OK.match(nom):
+            raise ValueError("Modèle de départ invalide")
+        chemin = os.path.join(essais, nom, "meilleur_modele.pt")
+    if not os.path.exists(chemin):
+        raise ValueError(f"Modèle de départ introuvable : {depart}")
+    vision = torch.load(chemin, map_location="cpu", weights_only=True).get("vision", "3vues")
+    return chemin, vision
+
+
+def construire_etapes(p, essais, donnees, biblio=None):
     """Traduit le formulaire en commandes `python -m autorouteur.entrainer / imiter`."""
     nom = str(p.get("nom", "")).strip()
     if not NOM_OK.match(nom):
         raise ValueError("Nom d'essai invalide : lettres, chiffres, tirets, points et soulignés seulement.")
     mode = p.get("mode")
+    depart = None
+    if p.get("depart"):
+        depart, vision_depart = modele_de_depart(str(p["depart"]), essais, biblio)
+        p = dict(p, vision=vision_depart)     # l'essai prend forcément la vision du modèle de départ
     commun = ["--donnees", donnees]
     if p.get("vision"):
         commun += ["--vision", p["vision"]]
@@ -200,31 +221,66 @@ def construire_etapes(p, essais, donnees):
             imi += [opt, str(_f(p[cle], typ))]
 
     d_final = os.path.join(essais, nom)
+    dep = ["--depart", depart] if depart else []
     if mode == "genetique":
-        argv = ["-m", "autorouteur.entrainer", "--modeles", d_final] + commun + gen + duree("duree", "jusqua")
-        if p.get("depart"):
-            depart = os.path.join(essais, p["depart"], "meilleur_modele.pt")
-            if not os.path.exists(depart):
-                raise ValueError(f"Pas de meilleur_modele.pt dans l'essai {p['depart']}")
-            argv += ["--depart", depart]
-        return [(d_final, argv)]
+        return [(d_final, ["-m", "autorouteur.entrainer", "--modeles", d_final] + commun + gen
+                 + duree("duree", "jusqua") + dep)]
     if mode == "imitation":
-        return [(d_final, ["-m", "autorouteur.imiter", "--modeles", d_final] + commun + imi + duree("duree", "jusqua"))]
+        return [(d_final, ["-m", "autorouteur.imiter", "--modeles", d_final] + commun + imi
+                 + duree("duree", "jusqua") + dep)]
     if mode == "hybride":
         d_imi = os.path.join(essais, nom + "-imitation")
         return [(d_imi, ["-m", "autorouteur.imiter", "--modeles", d_imi] + commun + imi
-                 + ["--duree", str(_f(p.get("duree_imitation")) or 60)]),
+                 + ["--duree", str(_f(p.get("duree_imitation")) or 60)] + dep),
                 (d_final, ["-m", "autorouteur.entrainer", "--modeles", d_final, "--depart",
                            os.path.join(d_imi, "meilleur_modele.pt")] + commun + gen + duree("duree", "jusqua"))]
     raise ValueError("Mode inconnu (genetique, imitation ou hybride)")
 
 
+def etapes_reprise(dossier, p, donnees):
+    """Relance un essai existant avec ses propres réglages (lus dans essai.json) : il reprend
+    sa dernière sauvegarde (population ou réseau), son compteur et son meilleur modèle."""
+    with open(os.path.join(dossier, "essai.json"), encoding="utf-8") as f:
+        essai = json.load(f)
+    mode, c = essai.get("mode"), essai.get("config", {})
+    if p.get("jusqua"):
+        if not re.match(r"^\d{1,2}:\d{2}$", p["jusqua"]):
+            raise ValueError("Heure de fin attendue au format HH:MM, ex. 06:00")
+        fin = ["--jusqua", p["jusqua"]]
+    else:
+        fin = ["--duree", str(_f(p.get("duree")) or 60)]
+    argv = ["--modeles", dossier, "--donnees", donnees, "--vision", c.get("vision", "3vues"),
+            "--carte-evaluation", c.get("carte_evaluation", "auto"), "--longueur-max", str(c.get("longueur_max_mm", 30.0))]
+    if c.get("augmentation") is False:
+        argv.append("--sans-augmentation")
+    if p.get("appareil") in ("cuda", "cpu"):
+        argv += ["--appareil", p["appareil"]]
+    if mode == "imitation":
+        for opt, cle in (("--exercices", "exercices_par_lot"), ("--taux", "taux_apprentissage"), ("--dagger", "dagger_max")):
+            if c.get(cle) is not None:
+                argv += [opt, str(c[cle])]
+        return [(dossier, ["-m", "autorouteur.imiter"] + argv + fin)]
+    if mode in ("genetique", "hybride"):
+        for opt, cle in (("--population", "population"), ("--exercices", "exercices_par_generation"),
+                         ("--mutation", "mutation_initiale"), ("--elite", "part_elite"), ("--parents", "part_parents")):
+            if c.get(cle) is not None:
+                argv += [opt, str(c[cle])]
+        if c.get("depart"):
+            argv += ["--depart", c["depart"]]
+        if c.get("demi_precision"):
+            argv.append("--demi-precision")
+        return [(dossier, ["-m", "autorouteur.entrainer"] + argv + fin)]
+    raise ValueError(f"Mode d'essai inconnu : {mode}")
+
+
 # ===================================================================== serveur
 
 class Application:
-    def __init__(self, essais, donnees):
+    def __init__(self, essais, donnees, bibliotheque="bibliotheque"):
+        from .bibliotheque import Bibliotheque
         self.essais = os.path.abspath(essais)
         self.donnees = os.path.abspath(donnees)
+        self.biblio = Bibliotheque(bibliotheque)
         os.makedirs(self.essais, exist_ok=True)
         self.mesures = Mesures()
         self.taches = {}
@@ -274,13 +330,42 @@ class Application:
         return out
 
     def lancer(self, p):
-        etapes = construire_etapes(p, self.essais, self.donnees)
-        nom = p["nom"].strip()
+        etapes = construire_etapes(p, self.essais, self.donnees, self.biblio)
+        return self._demarrer(p["nom"].strip(), etapes)
+
+    def _demarrer(self, nom, etapes):
         for t in self.taches.values():
             if not t.fini and any(os.path.normcase(d) == os.path.normcase(e[0]) for d, _ in t.etapes for e in etapes):
                 raise ValueError(f"L'essai {t.nom} utilise déjà ce dossier : arrêtez-le d'abord.")
         self.taches[nom] = Tache(nom, etapes, self.essais)
         return {"ok": True, "etapes": [" ".join(a) for _, a in etapes]}
+
+    def reprendre(self, p):
+        nom = p.get("essai")
+        return self._demarrer(nom, etapes_reprise(self.dossier(nom), p, self.donnees))
+
+    # --------------------------------------------------------------- bibliothèque de modèles
+    def bibliotheque(self):
+        return self.biblio.lister()
+
+    def sauver_modele(self, p):
+        return self.biblio.sauver_depuis_essai(self.dossier(p.get("essai")), p.get("modele", "meilleur"),
+                                               str(p.get("nom", "")).strip())
+
+    def fichier_modele(self, q):
+        """Chemin et nom de téléchargement d'un modèle (d'un essai ou de la bibliothèque)."""
+        from . import evaluer
+        if q.get("biblio"):
+            chemin = self.biblio.chemin(q["biblio"])
+            if not os.path.exists(chemin):
+                raise ValueError("modèle inconnu")
+            return chemin, q["biblio"] + ".pt"
+        nom, modele = q.get("essai"), q.get("modele", "meilleur")
+        d = self.dossier(nom)
+        chemin = evaluer.chemin_modele(d) if modele == "meilleur" else evaluer.modele_actuel(d) if modele == "actuel" else None
+        if not chemin or not os.path.exists(chemin):
+            raise ValueError("Cet essai n'a pas ce modèle.")
+        return chemin, f"{nom}_{'meilleur' if modele == 'meilleur' else 'dernier'}.pt"
 
     def arreter(self, p):
         nom = p.get("essai")
@@ -292,13 +377,40 @@ class Application:
             open(os.path.join(self.dossier(nom), "ARRETER"), "w").close()
         return {"ok": True}
 
-    def apercu(self, nom):
+    def apercu(self, nom, modele="auto", carte=None, biblio=None):
         from . import evaluer
+        if carte and carte not in self.infos_cartes():
+            raise ValueError("carte inconnue")
+        if biblio:
+            with self.verrou_apercu:
+                return self.biblio.apercu(biblio, self.donnees, carte or None)
+        if modele not in ("auto", "meilleur", "actuel"):
+            raise ValueError("modèle inconnu")
         with self.verrou_apercu:
-            r = evaluer.comparer_essai(self.dossier(nom), self.donnees)
+            r = evaluer.comparer_essai(self.dossier(nom), self.donnees, modele=modele, carte=carte or None)
         if r is None:
-            raise ValueError("Cet essai n'a pas encore de meilleur modèle (il apparaît après la 1re évaluation).")
+            raise ValueError("Cet essai n'a pas encore de modèle enregistré : attendez la fin de la 1re génération "
+                             "ou du 1er lot.")
         return r
+
+    def infos_cartes(self):
+        rep = os.path.join(self.donnees, "exercices")
+        return sorted(f[:-len(".json.gz")] for f in os.listdir(rep) if f.endswith(".json.gz")) if os.path.isdir(rep) else []
+
+    def modeles(self):
+        """Essais qui ont au moins un modèle à afficher, avec leur carte d'évaluation."""
+        from . import evaluer
+        out = []
+        for e in self.liste():
+            if e.get("en_attente"):
+                continue
+            d = os.path.join(self.essais, e["nom"])
+            m = evaluer.modeles_essai(d)
+            if m["meilleur"] or m["actuel"]:
+                out.append({"nom": e["nom"], "mode": e["mode"], "vision": e["config"].get("vision"),
+                            "meilleure": e["meilleure"], "iteration": e["iteration"], "en_cours": e["en_cours"],
+                            "carte_evaluation": evaluer.carte_evaluation_essai(d), "modeles": m, "debut": e.get("debut")})
+        return out
 
 
 def handler(app):
@@ -352,12 +464,36 @@ def handler(app):
                             "console": _queue(os.path.join(d, "console.txt"), 25)}
                 self._essayer(f)
             elif u.path == "/api/apercu":
-                self._essayer(lambda: app.apercu(q.get("essai")))
+                self._essayer(lambda: app.apercu(q.get("essai"), q.get("modele", "auto"), q.get("carte"), q.get("biblio")))
+            elif u.path == "/api/modeles":
+                self._essayer(app.modeles)
+            elif u.path == "/api/bibliotheque":
+                self._essayer(app.bibliotheque)
+            elif u.path == "/api/telecharger":
+                try:
+                    chemin, nom = app.fichier_modele(q)
+                except ValueError as e:
+                    return self._json({"erreur": str(e)}, 400)
+                with open(chemin, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{nom}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             else:
                 self.send_error(404)
 
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
+            u = urlparse(self.path)
+            if u.path == "/api/importer":       # fichier .pt brut dans le corps de la requête
+                q = {k: v[0] for k, v in parse_qs(u.query).items()}
+                if n > 200 * 1024 * 1024:
+                    return self._json({"erreur": "Fichier trop gros pour un modèle."}, 400)
+                octets = self.rfile.read(n)
+                return self._essayer(lambda: app.biblio.importer(octets, str(q.get("nom", "")).strip()))
             try:
                 p = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
@@ -367,6 +503,10 @@ def handler(app):
                 self._essayer(lambda: app.lancer(p))
             elif u == "/api/arreter":
                 self._essayer(lambda: app.arreter(p))
+            elif u == "/api/reprendre":
+                self._essayer(lambda: app.reprendre(p))
+            elif u == "/api/sauver_modele":
+                self._essayer(lambda: app.sauver_modele(p))
             else:
                 self.send_error(404)
 
@@ -377,10 +517,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--essais", default="essais", help="dossier des essais (défaut : essais)")
     ap.add_argument("--donnees", default="donnees", help="dossier des données extraites (défaut : donnees)")
+    ap.add_argument("--bibliotheque", default="bibliotheque", help="dossier des modèles mis de côté (défaut : bibliotheque)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--sans-navigateur", action="store_true", help="ne pas ouvrir le navigateur")
     args = ap.parse_args(argv)
-    app = Application(args.essais, args.donnees)
+    app = Application(args.essais, args.donnees, args.bibliotheque)
     serveur = ThreadingHTTPServer(("127.0.0.1", args.port), handler(app))
     url = f"http://127.0.0.1:{args.port}"
     print(f"Interface ouverte sur {url}")

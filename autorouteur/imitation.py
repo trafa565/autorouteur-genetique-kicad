@@ -41,6 +41,7 @@ class ConfigImitation:
     augmentation: bool = True
     vision: str = "3vues"
     graine: int = 0
+    depart: str = ""                    # modèle de départ (.pt) au lieu d'un réseau au hasard
 
 
 @dataclass
@@ -66,7 +67,14 @@ class Imitateur:
         self.opt = torch.optim.Adam([self.genes], lr=self.cfg.taux_apprentissage)
         self.etat = EtatImitation()
         self._eval = None
-        self.charger()
+        if not self.charger() and self.cfg.depart:
+            # Nouvel essai qui part d'un modèle existant (même vision obligatoire)
+            g0, _ = donnees.charger_modele(self.cfg.depart, self.device)
+            sim.set_vision(self.cfg.vision)
+            if g0.numel() != reseau.nb_poids():
+                raise ValueError("Le modèle de départ n'a pas la même vision que l'essai.")
+            with torch.no_grad():
+                self.genes.copy_(g0.reshape(1, -1))
 
     # --------------------------------------------------------------- sauvegarde
     def chemin(self, nom):
@@ -83,16 +91,17 @@ class Imitateur:
     def charger(self):
         p = self.chemin("imitation.pt")
         if not os.path.exists(p):
-            return
+            return False
         data = torch.load(p, map_location=self.device)
         if data.get("nb_poids") != reseau.nb_poids() or data.get("vision") != sim.VISION:
             print("  ! la sauvegarde ne correspond pas au réseau actuel : nouveau départ")
-            return
+            return False
         with torch.no_grad():
             self.genes.copy_(data["genes"].to(self.device))
         self.opt.load_state_dict(data["opt"])
         with open(self.chemin("etat.json"), encoding="utf-8") as f:
             self.etat = EtatImitation(**json.load(f))
+        return True
 
     # --------------------------------------------------------------- un lot
     def part_dagger(self):
@@ -195,4 +204,24 @@ class Imitateur:
             journal(info)
             if self.etat.iteration % cfg.sauvegarde_tous_les == 0:
                 self.sauver()
+        self.validation_finale(journal)
         self.sauver()
+
+    def validation_finale(self, journal=print):
+        """En fin de session : si le dernier lot n'a pas été évalué, on l'évalue, pour que même
+        un essai court ait un meilleur_modele.pt (affichage des pistes, affinage hybride)."""
+        it = self.etat.iteration
+        if it == 0 or (it % self.cfg.evaluation_tous_les == 0
+                       and os.path.exists(self.chemin("meilleur_modele.pt"))):
+            return
+        note, arrivee, _ = self.evaluer()
+        if note is None:
+            return
+        info = {"type": "fin", "iteration": it, "validation": round(note, 2),
+                "arrivee_pct": None if arrivee is None else round(arrivee, 1)}
+        if note > self.etat.meilleure_evaluation or not os.path.exists(self.chemin("meilleur_modele.pt")):
+            self.etat.meilleure_evaluation = max(note, self.etat.meilleure_evaluation)
+            donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.genes, iteration=it,
+                                  validation=note, mode="imitation")
+            info["nouveau_record"] = True
+        journal(info)

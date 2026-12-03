@@ -70,6 +70,10 @@ pre { background: var(--fond); border: 1px solid var(--bord); border-radius: 6px
 .liste-ex div.choisi { background: var(--accent-doux); }
 .liste-ex div span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vide { color: var(--doux); padding: 30px 0; text-align: center; }
+.cote { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.cote .plateau { height: 520px; }
+.cote b { display: block; font-size: 12px; color: var(--doux); font-weight: 500; margin-bottom: 3px; }
+.avert { color: var(--attente); }
 .onglets { display: flex; gap: 6px; margin-bottom: 14px; }
 .onglets button.actif { background: var(--accent-doux); border-color: var(--accent); }
 @media (max-width: 900px) { main { grid-template-columns: 1fr; } aside { border-right: 0; border-bottom: 1px solid var(--bord); } .vue-carte { grid-template-columns: 1fr; } }
@@ -82,7 +86,8 @@ pre { background: var(--fond); border: 1px solid var(--bord); border-radius: 6px
 </header>
 <main>
   <aside>
-    <button class="principal" style="width:100%;margin-bottom:12px" onclick="montrerFormulaire()">+ Nouvel essai</button>
+    <button class="principal" style="width:100%;margin-bottom:8px" onclick="montrerFormulaire()">+ Nouvel essai</button>
+    <button style="width:100%;margin-bottom:12px" onclick="montrerVisualiseur()">Visualiser les modèles</button>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
       <b>Essais</b>
       <button id="btnComparer" onclick="montrerComparaison()" disabled>Comparer (0)</button>
@@ -196,11 +201,16 @@ const brutEtLisse = (pts, couleur) => [{pts, couleur, opacite: .22, epais: 1}, {
 const legende = items => `<div class="legende">${items.map(i => `<span><i style="background:${i.couleur};${i.tirets ? "background:repeating-linear-gradient(90deg," + i.couleur + " 0 5px,transparent 5px 8px)" : ""}"></i>${esc(i.nom)}</span>`).join("")}</div>`;
 
 // ------------------------------------------------------------------ formulaire
-function montrerFormulaire() {
+async function montrerFormulaire(opts = {}) {
   vue = {type: "formulaire"}; rafraichir();
   const G = INFOS.defauts.genetique, I = INFOS.defauts.imitation;
   const n = new Date(), nom = `essai-${n.getFullYear()}${String(n.getMonth() + 1).padStart(2, "0")}${String(n.getDate()).padStart(2, "0")}-${String(n.getHours()).padStart(2, "0")}${String(n.getMinutes()).padStart(2, "0")}`;
   const avecModele = ESSAIS.filter(e => e.modele);
+  let biblio = []; try { biblio = await api("/api/bibliotheque"); } catch (_) {}
+  if (vue.type !== "formulaire") return;
+  const optionsDepart = `<option value="">non, partir de zéro (réseau au hasard)</option>`
+    + (avecModele.length ? `<optgroup label="Meilleur modèle d'un essai">${avecModele.map(e => `<option value="essai:${esc(e.nom)}">${esc(e.nom)} (note ${fr(e.meilleure)}, ${esc(e.config?.vision || "?")})</option>`).join("")}</optgroup>` : "")
+    + (biblio.length ? `<optgroup label="Bibliothèque">${biblio.map(b => `<option value="biblio:${esc(b.nom)}">${esc(b.nom)} (note ${fr(b.note)}, ${esc(b.vision)})</option>`).join("")}</optgroup>` : "");
   $("#contenu").innerHTML = `
   <div class="bloc"><h2>Nouvel essai</h2>
     <div class="ligne"><label>Nom de l'essai<input id="f_nom" value="${nom}" size="30"></label></div>
@@ -245,8 +255,11 @@ function montrerFormulaire() {
       <label>Part de l'élite<input type="number" id="f_elite" value="${G.part_elite}" step="0.01" min="0" max="1"></label>
       <label>Part des parents<input type="number" id="f_parents" value="${G.part_parents}" step="0.05" min="0" max="1"></label>
     </div>
-    <div class="ligne" id="d_depart"><label>Partir du meilleur modèle d'un essai<select id="f_depart"><option value="">non, partir de zéro</option>${avecModele.map(e => `<option>${esc(e.nom)}</option>`).join("")}</select></label></div>
     </div>
+
+    <h3>Point de départ</h3>
+    <div class="ligne" id="d_depart"><label>Partir d'un modèle existant<select id="f_depart">${optionsDepart}</select></label></div>
+    <div class="aide" id="a_depart">En génétique, toute la population part de ce modèle avec de petites variations. En imitation (et dans la 1re étape de l'hybride), le réseau part de ce modèle au lieu d'un réseau au hasard. L'essai prend alors la vision du modèle.</div>
 
     <div class="ligne" style="margin-top:14px"><button class="principal" onclick="lancer()">Lancer l'essai</button><span id="f_msg"></span></div>
   </div>`;
@@ -255,9 +268,11 @@ function montrerFormulaire() {
     $("#d_imi").style.display = m === "hybride" ? "" : "none";
     $("#s_imi").style.display = m === "genetique" ? "none" : "";
     $("#s_gen").style.display = m === "imitation" ? "none" : "";
-    $("#d_depart").style.display = m === "genetique" ? "" : "none";
     $("#t_duree").textContent = m === "hybride" ? "Affinage génétique (minutes)" : "Durée (minutes)";
   };
+  if (opts.mode) $(`input[name=mode][value=${opts.mode}]`).checked = true;
+  if (opts.depart) $("#f_depart").value = opts.depart;
+  if (opts.nom) $("#f_nom").value = opts.nom;
   document.querySelectorAll("input[name=mode]").forEach(r => r.onchange = majMode); majMode();
 }
 async function lancer() {
@@ -267,7 +282,7 @@ async function lancer() {
     longueur_max: v("#f_longueur"), appareil: v("#f_appareil"), augmentation: $("#f_aug").checked,
     exercices_imitation: v("#f_exi"), taux: v("#f_taux"), dagger: v("#f_dagger"),
     population: v("#f_pop"), exercices: v("#f_exg"), mutation: v("#f_mut"), elite: v("#f_elite"), parents: v("#f_parents"),
-    depart: p_mode() === "genetique" ? v("#f_depart") : ""};
+    depart: v("#f_depart")};
   function p_mode() { return $("input[name=mode]:checked").value; }
   try {
     await api("/api/lancer", p);
@@ -287,8 +302,12 @@ function montrerEssai(nom) {
     <div class="aide">Moyenne de 0 à 100 sur des pistes jamais vues à l'entraînement. Plus c'est haut, plus les pistes proposées ressemblent aux vôtres.</div>
     <svg class="graphe" id="g_val"></svg><div id="l_val"></div></div>
   <div class="bloc"><h2 id="t_ent">Entraînement</h2><div class="aide" id="a_ent"></div><svg class="graphe" id="g_ent"></svg><div id="l_ent"></div></div>
+  <div class="bloc"><h2>Reprendre et modèles</h2>
+    <div class="aide">« Reprendre » relance cet essai avec ses réglages : il repart de sa dernière sauvegarde (population ou réseau), garde son compteur et son meilleur modèle. Pour partir de son meilleur modèle avec d'autres réglages, créez plutôt un nouvel essai.</div>
+    <div class="ligne" id="e_reprise"></div>
+    <div class="ligne" id="e_modeles"></div><div id="e_msg" class="aide"></div></div>
   <div class="bloc"><h2>Pistes proposées sur la carte d'évaluation</h2>
-    <div class="aide">Calcule les pistes du meilleur modèle de l'essai et les affiche à côté des vôtres. Quelques secondes sur la carte graphique.</div>
+    <div class="aide">Calcule les pistes du meilleur modèle de l'essai (ou de son dernier réseau s'il n'a pas encore été évalué) et les affiche à côté des vôtres. Quelques secondes sur la carte graphique. Pour choisir le modèle, la carte ou l'affichage côte à côte : bouton « Visualiser les modèles ».</div>
     <button onclick="chargerApercu()" id="b_apercu">Afficher les pistes</button><div id="apercu"></div></div>
   <div class="bloc"><h2>Journal</h2><pre id="e_journal"></pre></div>`;
   rafraichir();
@@ -304,6 +323,7 @@ async function majEssai() {
   $("#e_boutons").innerHTML = e.en_cours
     ? `<button onclick="arreter('${esc(nom)}')">Arrêter proprement</button> <button class="danger" onclick="arreter('${esc(nom)}', true)">Forcer l'arrêt</button>`
     : `<span class="badge">${t?.erreur ? "arrêté sur une erreur" : "terminé ou arrêté"}</span>`;
+  majActionsEssai(e);
   const derniere = m.filter(x => x.type === "generation" || x.type === "imitation").at(-1) || {};
   const c = e.config || {};
   $("#e_chiffres").innerHTML = [
@@ -347,6 +367,36 @@ async function majEssai() {
     if (enBas) pre.scrollTop = pre.scrollHeight;
   } catch (_) {}
 }
+function majActionsEssai(e) {
+  // ne redessine que si l'état change (sinon on perdrait la saisie en cours toutes les 4 s)
+  const cle = `${e.nom}|${e.en_cours}|${e.modele}|${e.iteration}`;
+  if ($("#e_reprise").dataset.cle === cle) return;
+  $("#e_reprise").dataset.cle = cle;
+  const nomJs = esc(JSON.stringify(e.nom));
+  $("#e_reprise").innerHTML = e.en_cours ? '<span class="aide">Essai en cours : arrêtez-le avant de le reprendre.</span>' : `
+    <label>Durée (minutes)<input type="number" id="r_duree" value="60" min="1"></label>
+    <label>ou jusqu'à (HH:MM)<input id="r_jusqua" placeholder="06:00" size="6"></label>
+    <button class="principal" onclick="reprendre(${nomJs})">Reprendre l'essai</button>`;
+  const dl = (mod, txt) => `<a href="/api/telecharger?essai=${encodeURIComponent(e.nom)}&modele=${mod}" download><button>${txt}</button></a>`;
+  $("#e_modeles").innerHTML = (e.modele ? `
+      <button onclick="montrerFormulaire({depart: 'essai:' + ${nomJs}, mode: 'genetique'})">Nouvel essai depuis ce meilleur modèle</button>
+      <button onclick="sauverModele(${nomJs}, 'meilleur')">Mettre le meilleur modèle dans la bibliothèque</button>
+      ${dl("meilleur", "Télécharger le meilleur modèle (.pt)")}` : '<span class="aide">Pas encore de meilleur modèle (il est enregistré à chaque évaluation et à la fin de l\'essai).</span>')
+    + (e.iteration ? `${dl("actuel", "Télécharger le dernier réseau (.pt)")}` : "");
+}
+async function reprendre(nom) {
+  try {
+    await api("/api/reprendre", {essai: nom, duree: $("#r_duree").value, jusqua: $("#r_jusqua").value.trim()});
+    $("#e_msg").textContent = "Essai relancé : il reprend depuis sa dernière sauvegarde.";
+    setTimeout(rafraichir, 1500);
+  } catch (err) { $("#e_msg").innerHTML = `<span class="erreur">${esc(err.message)}</span>`; }
+}
+async function sauverModele(essai, modele, cible = "#e_msg") {
+  const nom = prompt("Nom du modèle dans la bibliothèque (lettres, chiffres, tirets) :", `${essai}-${modele === "meilleur" ? "meilleur" : "dernier"}`);
+  if (!nom) return;
+  try { await api("/api/sauver_modele", {essai, modele, nom: nom.trim()}); $(cible).textContent = `Modèle « ${nom.trim()} » ajouté à la bibliothèque.`; }
+  catch (err) { $(cible).innerHTML = `<span class="erreur">${esc(err.message)}</span>`; }
+}
 async function arreter(nom, forcer = false) {
   if (forcer && !confirm("Forcer l'arrêt sans sauvegarde ? Le travail depuis la dernière sauvegarde (10 à 25 itérations) sera perdu.")) return;
   try { await api("/api/arreter", {essai: nom, forcer}); } catch (e) { alert(e.message); }
@@ -355,6 +405,8 @@ async function arreter(nom, forcer = false) {
 
 // ------------------------------------------------------------------ pistes sur la carte
 let APERCU = null, exChoisi = 0, filtre = "tous", vb = null, carteEntiere = false;
+let AFFICHAGE = "superpose", CACHEES = new Set();   // couches masquées
+const NOMS_MODELES = {meilleur: "meilleur modèle (le mieux noté sur la carte d'évaluation)", actuel: "dernier réseau de l'essai (pas forcément évalué)", bibliotheque: "modèle de la bibliothèque"};
 async function chargerApercu() {
   const b = $("#b_apercu"); b.disabled = true; b.textContent = "Calcul en cours...";
   try {
@@ -367,19 +419,31 @@ async function chargerApercu() {
 function dessinerApercu() {
   const A = APERCU, ex = A.exercices;
   const ordre = ex.map((e, i) => i).filter(i => filtre === "tous" || !ex[i].arrive).sort((a, b) => ex[a].note - ex[b].note);
+  const inf = A.infos || {}, quand = inf.generation != null ? `génération ${inf.generation}` : inf.iteration != null ? `lot ${inf.iteration}` : "";
+  const cote = AFFICHAGE === "cote";
   $("#apercu").innerHTML = `
-    <div class="chiffres" style="margin:12px 0"><div><b>${fr(A.note)}</b><span>note moyenne (${ex.length} pistes de ${esc(A.carte)})</span></div>
+    <div class="aide" style="margin-top:12px">${esc(NOMS_MODELES[A.modele] || "modèle")}${quand ? " · " + quand : ""} · vision ${esc(A.vision)} · carte ${esc(A.carte)}
+      ${A.carte_vue ? '<br><span class="avert">Attention : cette carte a servi à l\'entraînement de l\'essai, la note est donc flatteuse. La vraie mesure est sur la carte d\'évaluation.</span>' : ""}</div>
+    <div class="chiffres" style="margin:8px 0 12px"><div><b>${fr(A.note)}</b><span>note moyenne (${ex.length} pistes de ${esc(A.carte)})</span></div>
       <div><b>${fr(A.arrivee_pct, 0)} %</b><span>pistes arrivées au bon pad</span></div><div><b>${fr(A.instinct)}</b><span>instinct seul</span></div></div>
     <div class="ligne"><label class="case"><input type="radio" name="filtre" value="tous" ${filtre === "tous" ? "checked" : ""}> toutes les pistes</label>
       <label class="case"><input type="radio" name="filtre" value="echecs" ${filtre !== "tous" ? "checked" : ""}> seulement celles qui n'arrivent pas</label>
       <button onclick="carteEntiere=!carteEntiere;vb=null;dessinerPlateau()">Carte entière / zoom sur la piste</button>
       <button onclick="suivant(-1)">◀ Précédente</button><button onclick="suivant(1)">Suivante ▶</button></div>
-    <div class="vue-carte"><div><svg class="plateau" id="plateau"></svg>
-      <div class="legende"><span><i style="background:#ccc;opacity:.45;height:7px"></i>votre piste (large, pâle)</span><span><i style="background:#fff"></i>proposition de l'IA (fine, contour blanc)</span>
+    <div class="ligne"><label class="case"><input type="radio" name="affichage" value="superpose" ${!cote ? "checked" : ""}> superposées</label>
+      <label class="case"><input type="radio" name="affichage" value="cote" ${cote ? "checked" : ""}> côte à côte</label>
+      <span style="color:var(--doux);font-size:12px">Couches :</span>
+      ${A.plateau.couches.map(c => `<label class="case"><input type="checkbox" class="couche" value="${esc(c)}" ${CACHEES.has(c) ? "" : "checked"}><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${COUCHES[c] || "#888"}"></i>${esc(c)}</label>`).join("")}</div>
+    <div class="vue-carte"><div>${cote
+      ? `<div class="cote"><div><b>Votre piste</b><svg class="plateau" id="plateau"></svg></div><div><b>Proposition de l'IA</b><svg class="plateau" id="plateau2"></svg></div></div>`
+      : `<svg class="plateau" id="plateau"></svg>`}
+      <div class="legende">${cote ? "" : `<span><i style="background:#ccc;opacity:.45;height:7px"></i>votre piste (large, pâle)</span><span><i style="background:#fff"></i>proposition de l'IA (fine, contour blanc)</span>`}
       ${Object.entries(COUCHES).filter(([c]) => A.plateau.couches.includes(c)).map(([c, k]) => `<span><i style="background:${k}"></i>${c}</span>`).join("")}<span>molette : zoom · glisser : déplacer</span></div>
       <div id="infoEx" class="aide"></div></div>
       <div class="liste-ex"><div style="cursor:default;color:var(--doux)"><span>de la moins bonne à la meilleure</span><span>note</span></div>${ordre.map(i => `<div data-i="${i}" class="${i === exChoisi ? "choisi" : ""}"><span>${esc(ex[i].net || "piste " + ex[i].index)} · ${fr(ex[i].longueur)} mm</span><span>${ex[i].arrive ? "" : "✗ "}${fr(ex[i].note, 0)}</span></div>`).join("") || '<div>Aucune</div>'}</div></div>`;
   document.querySelectorAll("input[name=filtre]").forEach(r => r.onchange = () => { filtre = r.value; dessinerApercu(); });
+  document.querySelectorAll("input[name=affichage]").forEach(r => r.onchange = () => { AFFICHAGE = r.value; vb = null; dessinerApercu(); });
+  document.querySelectorAll("input.couche").forEach(c => c.onchange = () => { c.checked ? CACHEES.delete(c.value) : CACHEES.add(c.value); dessinerPlateau(); });
   document.querySelectorAll(".liste-ex div[data-i]").forEach(d => d.onclick = () => { exChoisi = +d.dataset.i; vb = null; dessinerApercu(); });
   if (!ordre.includes(exChoisi) && ordre.length) { exChoisi = ordre[0]; vb = null; return dessinerApercu(); }
   dessinerPlateau(); interactions();
@@ -393,7 +457,7 @@ function suivant(sens) {
 function chemins(path, attrs) {
   // découpe un tracé [[x, y, couche], ...] en morceaux par couche, avec un rond à chaque via
   let s = "", morceau = [], couche = null;
-  const fin = () => { if (morceau.length > 1) s += `<polyline points="${morceau.map(p => p[0] + "," + p[1]).join(" ")}" ${attrs(couche)}/>`; };
+  const fin = () => { if (morceau.length > 1 && !CACHEES.has(couche)) s += `<polyline points="${morceau.map(p => p[0] + "," + p[1]).join(" ")}" ${attrs(couche)}/>`; };
   for (const p of path) {
     if (p[2] !== couche) { fin(); if (couche !== null) s += `<circle cx="${p[0]}" cy="${p[1]}" r="0.3" fill="none" stroke="#fff" stroke-width="0.08"/>`; morceau = morceau.length ? [morceau.at(-1).slice(0, 2).concat(p[2])] : []; couche = p[2]; }
     morceau.push(p);
@@ -407,17 +471,19 @@ function dessinerPlateau() {
   const ordreC = ["B.Cu", "In2.Cu", "In1.Cu", "F.Cu"];
   let s = "";
   if (P.contour) s += `<rect x="${P.contour[0]}" y="${P.contour[1]}" width="${P.contour[2] - P.contour[0]}" height="${P.contour[3] - P.contour[1]}" fill="#161c22" stroke="#d8c26b" stroke-width="0.15"/>`;
-  for (const c of ordreC) s += P.pistes.filter(t => t[5] === c && !cache.has(t[6])).map(t => `<line x1="${t[0]}" y1="${t[1]}" x2="${t[2]}" y2="${t[3]}" stroke="${COUCHES[c] || "#888"}" stroke-width="${t[4]}" stroke-linecap="round" opacity=".35"/>`).join("");
-  s += P.pads.map(p => { const r = p[5] === "circle" || p[5] === "oval" ? Math.min(p[2], p[3]) / 2 : p[5] === "roundrect" ? p[7] : 0;
+  for (const c of ordreC) if (!CACHEES.has(c)) s += P.pistes.filter(t => t[5] === c && !cache.has(t[6])).map(t => `<line x1="${t[0]}" y1="${t[1]}" x2="${t[2]}" y2="${t[3]}" stroke="${COUCHES[c] || "#888"}" stroke-width="${t[4]}" stroke-linecap="round" opacity=".35"/>`).join("");
+  s += P.pads.filter(p => p[6] === "*" || !CACHEES.has(p[6])).map(p => { const r = p[5] === "circle" || p[5] === "oval" ? Math.min(p[2], p[3]) / 2 : p[5] === "roundrect" ? p[7] : 0;
     return `<rect x="${-p[2] / 2}" y="${-p[3] / 2}" width="${p[2]}" height="${p[3]}" rx="${r}" transform="translate(${p[0]} ${p[1]}) rotate(${-p[4]})" fill="${p[6] === "*" ? "#b8a24a" : COUCHES[p[6]] || "#888"}" opacity=".6"/>`; }).join("");
   s += P.vias.filter(v => !cacheV.has(v[3])).map(v => `<circle cx="${v[0]}" cy="${v[1]}" r="${v[2] / 2}" fill="#9aa4ad" opacity=".5"/>`).join("");
-  const w = ex.largeur || 0.25;
-  s += chemins(ex.reference, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${Math.max(w * 2.2, 0.45)}" stroke-linecap="round" stroke-linejoin="round" opacity=".45"`);
-  s += chemins(ex.propose, () => `fill="none" stroke="#fff" stroke-width="${Math.max(w * 0.9, 0.2)}" stroke-linecap="round" stroke-linejoin="round"`);
-  s += chemins(ex.propose, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${Math.max(w * 0.45, 0.1)}" stroke-linecap="round" stroke-linejoin="round"`);
+  const w = ex.largeur || 0.25, cote = AFFICHAGE === "cote";
+  const ref = chemins(ex.reference, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${cote ? Math.max(w, 0.2) : Math.max(w * 2.2, 0.45)}" stroke-linecap="round" stroke-linejoin="round" opacity="${cote ? 1 : .45}"`);
+  const prop = chemins(ex.propose, () => `fill="none" stroke="#fff" stroke-width="${Math.max(w * 0.9, 0.2)}" stroke-linecap="round" stroke-linejoin="round"`)
+    + chemins(ex.propose, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${Math.max(w * 0.45, 0.1)}" stroke-linecap="round" stroke-linejoin="round"`);
   const r0 = ex.reference[0], r1 = ex.reference.at(-1);
-  s += `<circle cx="${r0[0]}" cy="${r0[1]}" r="0.35" fill="none" stroke="#7cf29a" stroke-width="0.1"/><circle cx="${r1[0]}" cy="${r1[1]}" r="0.35" fill="none" stroke="#ff7b7b" stroke-width="0.1"/>`;
-  const svg = $("#plateau"); svg.innerHTML = s;
+  const bouts = `<circle cx="${r0[0]}" cy="${r0[1]}" r="0.35" fill="none" stroke="#7cf29a" stroke-width="0.1"/><circle cx="${r1[0]}" cy="${r1[1]}" r="0.35" fill="none" stroke="#ff7b7b" stroke-width="0.1"/>`;
+  const svg = $("#plateau"), svg2 = $("#plateau2");
+  if (cote && svg2) { svg.innerHTML = s + ref + bouts; svg2.innerHTML = s + prop + bouts; }
+  else svg.innerHTML = s + ref + prop + bouts;
   if (!vb) {
     let xs, ys;
     if (carteEntiere && P.contour) { xs = [P.contour[0], P.contour[2]]; ys = [P.contour[1], P.contour[3]]; }
@@ -428,18 +494,105 @@ function dessinerPlateau() {
     if (lw / lh < ratio) { const n = lh * ratio; vb = [x0 - (n - lw) / 2, y0, n, lh]; } else { const n = lw / ratio; vb = [x0, y0 - (n - lh) / 2, lw, n]; }
   }
   svg.setAttribute("viewBox", vb.join(" "));
+  if (svg2) svg2.setAttribute("viewBox", vb.join(" "));
   $("#infoEx").textContent = `${ex.net || "piste " + ex.index} : note ${fr(ex.note)} / 100, ${ex.arrive ? "arrivée au bon pad" : "n'arrive pas au pad cible"}, longueur ${fr(ex.longueur)} mm, largeur ${fr(w, 2)} mm. Cercle vert : départ, cercle rouge : arrivée.`;
 }
 function interactions() {
-  const svg = $("#plateau"); if (!svg) return;
-  svg.onwheel = ev => { ev.preventDefault(); const r = svg.getBoundingClientRect(), f = ev.deltaY > 0 ? 1.2 : 1 / 1.2;
-    const mx = vb[0] + (ev.clientX - r.left) / r.width * vb[2], my = vb[1] + (ev.clientY - r.top) / r.height * vb[3];
-    vb = [mx - (mx - vb[0]) * f, my - (my - vb[1]) * f, vb[2] * f, vb[3] * f]; svg.setAttribute("viewBox", vb.join(" ")); };
-  let tire = null;
-  svg.onpointerdown = ev => { tire = [ev.clientX, ev.clientY, vb.slice()]; svg.setPointerCapture(ev.pointerId); svg.style.cursor = "grabbing"; };
-  svg.onpointermove = ev => { if (!tire) return; const r = svg.getBoundingClientRect();
-    vb = [tire[2][0] - (ev.clientX - tire[0]) / r.width * vb[2], tire[2][1] - (ev.clientY - tire[1]) / r.height * vb[3], vb[2], vb[3]]; svg.setAttribute("viewBox", vb.join(" ")); };
-  svg.onpointerup = () => { tire = null; svg.style.cursor = "grab"; };
+  // zoom et déplacement ; en côte à côte, les deux vues bougent ensemble
+  const svgs = ["#plateau", "#plateau2"].map(s => $(s)).filter(Boolean);
+  const appliquer = () => svgs.forEach(s => s.setAttribute("viewBox", vb.join(" ")));
+  for (const svg of svgs) {
+    svg.onwheel = ev => { ev.preventDefault(); const r = svg.getBoundingClientRect(), f = ev.deltaY > 0 ? 1.2 : 1 / 1.2;
+      const mx = vb[0] + (ev.clientX - r.left) / r.width * vb[2], my = vb[1] + (ev.clientY - r.top) / r.height * vb[3];
+      vb = [mx - (mx - vb[0]) * f, my - (my - vb[1]) * f, vb[2] * f, vb[3] * f]; appliquer(); };
+    let tire = null;
+    svg.onpointerdown = ev => { tire = [ev.clientX, ev.clientY, vb.slice()]; svg.setPointerCapture(ev.pointerId); svg.style.cursor = "grabbing"; };
+    svg.onpointermove = ev => { if (!tire) return; const r = svg.getBoundingClientRect();
+      vb = [tire[2][0] - (ev.clientX - tire[0]) / r.width * vb[2], tire[2][1] - (ev.clientY - tire[1]) / r.height * vb[3], vb[2], vb[3]]; appliquer(); };
+    svg.onpointerup = () => { tire = null; svg.style.cursor = "grab"; };
+  }
+}
+
+// ------------------------------------------------------------------ visualiseur des modèles
+let MODELES = [], BIBLIO = [];
+async function montrerVisualiseur(choix) {
+  vue = {type: "visualiseur"};
+  $("#contenu").innerHTML = `<div class="bloc"><h2>Visualiser les modèles</h2><div class="vide">Chargement...</div></div>`;
+  rafraichir();
+  try { [MODELES, BIBLIO] = await Promise.all([api("/api/modeles"), api("/api/bibliotheque")]); }
+  catch (e) { $("#contenu").innerHTML = `<p class="erreur">${esc(e.message)}</p>`; return; }
+  if (vue.type !== "visualiseur") return;
+  const tri = MODELES.slice().sort((a, b) => (b.meilleure ?? -1) - (a.meilleure ?? -1));
+  const dlB = n => `<a href="/api/telecharger?biblio=${encodeURIComponent(n)}" download><button>Télécharger</button></a>`;
+  $("#contenu").innerHTML = `
+  <div class="bloc"><h2>Visualiser les modèles</h2>
+    <div class="aide">Choisissez un modèle : l'IA route les pistes de la carte choisie, et vous comparez avec les vôtres, piste par piste, avec la note de chacune. Les essais sont classés du mieux noté au moins bien noté.</div>
+    ${tri.length || BIBLIO.length ? `<div class="ligne">
+      <label>Modèle de<select id="v_essai">
+        ${tri.length ? `<optgroup label="Essais">${tri.map(m => `<option value="${esc(m.nom)}">${esc(m.nom)} · ${NOMS_MODES[m.mode] || esc(m.mode)} · ${esc(m.vision || "?")} · note ${fr(m.meilleure)}${m.en_cours ? " · en cours" : ""}</option>`).join("")}</optgroup>` : ""}
+        ${BIBLIO.length ? `<optgroup label="Bibliothèque">${BIBLIO.map(b => `<option value="biblio:${esc(b.nom)}">${esc(b.nom)} · ${esc(b.vision)} · note ${fr(b.note)}</option>`).join("")}</optgroup>` : ""}
+      </select></label>
+      <label id="l_modele">Modèle<select id="v_modele"></select></label>
+      <label>Carte<select id="v_carte"></select></label>
+      <button class="principal" id="v_go" onclick="chargerVisualiseur()">Afficher les pistes</button>
+    </div>` : `<p>Aucun modèle pour l'instant. Un modèle apparaît à la fin de la 1re génération (génétique) ou du 1er lot (imitation), ou importez-en un ci-dessous.</p>`}
+    <div id="v_msg" class="aide"></div>
+    <div id="apercu"></div></div>
+  <div class="bloc"><h2>Bibliothèque de modèles</h2>
+    <div class="aide">Les modèles mis de côté (dossier « bibliotheque » du projet). Pour en ajouter un depuis un essai : page de l'essai, « Mettre le meilleur modèle dans la bibliothèque ». Un modèle de la bibliothèque peut servir de point de départ à un nouvel essai.</div>
+    ${BIBLIO.length ? `<table><tr><th>nom</th><th>vision</th><th>note</th><th>carte d'évaluation</th><th>origine</th><th></th></tr>${BIBLIO.map(b => `<tr>
+      <td>${esc(b.nom)}</td><td>${esc(b.vision)}</td><td>${fr(b.note)}</td><td>${esc(b.carte_evaluation || "?")}</td><td style="color:var(--doux)">${esc(b.source || "")}</td>
+      <td style="white-space:nowrap"><button onclick="montrerVisualiseur(${esc(JSON.stringify("biblio:" + b.nom))})">Afficher</button> ${dlB(b.nom)}
+        <button onclick="montrerFormulaire({depart: ${esc(JSON.stringify("biblio:" + b.nom))}, mode: 'genetique'})">Nouvel essai depuis</button></td></tr>`).join("")}</table>`
+      : '<p class="aide">La bibliothèque est vide.</p>'}
+    <h3>Importer un modèle (.pt)</h3>
+    <div class="ligne"><label>Fichier<input type="file" id="i_fichier" accept=".pt"></label>
+      <label>Nom dans la bibliothèque<input id="i_nom" size="24"></label>
+      <button onclick="importerModele()">Importer</button></div><div id="i_msg" class="aide"></div></div>`;
+  if (!tri.length && !BIBLIO.length) return;
+  $("#i_fichier").onchange = () => { const f = $("#i_fichier").files[0]; if (f && !$("#i_nom").value) $("#i_nom").value = f.name.replace(/\.pt$/i, "").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 60); };
+  const majChoix = () => {
+    const v = $("#v_essai").value;
+    if (v.startsWith("biblio:")) {
+      const b = BIBLIO.find(x => "biblio:" + x.nom === v);
+      $("#l_modele").style.display = "none";
+      $("#v_carte").innerHTML = `<option value="">${esc(b.carte_evaluation || "automatique")} (évaluation du modèle)</option>`
+        + INFOS.cartes.filter(c => c !== b.carte_evaluation).map(c => `<option value="${esc(c)}">${esc(c)}${b.carte_evaluation ? " (vue à l'entraînement)" : ""}</option>`).join("");
+      return;
+    }
+    $("#l_modele").style.display = "";
+    const m = MODELES.find(x => x.nom === v);
+    $("#v_modele").innerHTML = [m.modeles.meilleur ? `<option value="meilleur">meilleur modèle (note ${fr(m.meilleure)})</option>` : "",
+      m.modeles.actuel ? `<option value="actuel">dernier réseau (${m.mode === "imitation" ? "lot" : "génération"} ${m.iteration ?? "?"})</option>` : ""].join("");
+    const ce = m.carte_evaluation;
+    $("#v_carte").innerHTML = `<option value="">${esc(ce || "carte d'évaluation")} (évaluation, jamais vue)</option>`
+      + INFOS.cartes.filter(c => c !== ce).map(c => `<option value="${esc(c)}">${esc(c)} (vue à l'entraînement)</option>`).join("");
+  };
+  $("#v_essai").onchange = majChoix;
+  if (choix && [...$("#v_essai").options].some(o => o.value === choix)) $("#v_essai").value = choix;
+  majChoix();
+  if (choix) chargerVisualiseur();
+}
+async function importerModele() {
+  const f = $("#i_fichier").files[0], nom = $("#i_nom").value.trim();
+  if (!f || !nom) { $("#i_msg").innerHTML = '<span class="erreur">Choisissez un fichier .pt et un nom.</span>'; return; }
+  try {
+    const r = await fetch(`/api/importer?nom=${encodeURIComponent(nom)}`, {method: "POST", body: f});
+    const j = await r.json(); if (!r.ok) throw new Error(j.erreur || r.statusText);
+    montrerVisualiseur();
+  } catch (e) { $("#i_msg").innerHTML = `<span class="erreur">${esc(e.message)}</span>`; }
+}
+async function chargerVisualiseur() {
+  const b = $("#v_go"), essai = $("#v_essai").value, modele = $("#v_modele").value, carte = $("#v_carte").value;
+  b.disabled = true; b.textContent = "Calcul en cours..."; $("#v_msg").textContent = "Le réseau route les pistes : quelques secondes en vision 3vues, plusieurs minutes pour les grandes visions.";
+  try {
+    APERCU = await api(essai.startsWith("biblio:")
+      ? `/api/apercu?biblio=${encodeURIComponent(essai.slice(7))}&carte=${encodeURIComponent(carte)}`
+      : `/api/apercu?essai=${encodeURIComponent(essai)}&modele=${encodeURIComponent(modele)}&carte=${encodeURIComponent(carte)}`);
+    if (vue.type !== "visualiseur") return;
+    exChoisi = -1; vb = null; $("#v_msg").textContent = ""; dessinerApercu();
+  } catch (e) { $("#v_msg").innerHTML = `<span class="erreur">${esc(e.message)}</span>`; }
+  b.disabled = false; b.textContent = "Afficher les pistes";
 }
 
 // ------------------------------------------------------------------ comparaison

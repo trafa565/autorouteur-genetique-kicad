@@ -28,6 +28,7 @@ def parser():
     ap.add_argument("--carte-evaluation", default="auto", help="carte gardée de côté (défaut : automatique)")
     ap.add_argument("--sans-augmentation", action="store_true", help="pas de rotations ni de miroirs")
     ap.add_argument("--appareil", help="cuda ou cpu (par défaut : cuda si disponible)")
+    ap.add_argument("--depart", help="modèle de départ (.pt, même vision), au lieu d'un réseau au hasard")
     return ap
 
 
@@ -35,7 +36,8 @@ def main(argv=None):
     args = parser().parse_args(argv)
     cfg = imitation.ConfigImitation()
     for attr, val in (("exercices_par_lot", args.exercices), ("taux_apprentissage", args.taux),
-                      ("dagger_max", args.dagger), ("longueur_max_mm", args.longueur_max), ("vision", args.vision)):
+                      ("dagger_max", args.dagger), ("longueur_max_mm", args.longueur_max), ("vision", args.vision),
+                      ("depart", args.depart)):
         if val is not None:
             setattr(cfg, attr, val)
     cfg.carte_evaluation = args.carte_evaluation

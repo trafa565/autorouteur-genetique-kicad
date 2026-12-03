@@ -236,4 +236,23 @@ class Entraineur:
             if self.etat.generation % cfg.sauvegarde_tous_les == 0:
                 self.sauver()
         pool.shutdown(wait=False, cancel_futures=True)
+        self.validation_finale(journal)
         self.sauver()
+
+    def validation_finale(self, journal=print):
+        """En fin de session : si la dernière génération n'a pas été évaluée, on l'évalue, pour
+        que même un essai court ait un meilleur_modele.pt à afficher dans l'interface."""
+        g = self.etat.generation
+        if g == 0 or (g % self.cfg.validation_tous_les == 0
+                      and os.path.exists(self.chemin("meilleur_modele.pt"))):
+            return
+        v = self.valider()
+        if v is None:
+            return
+        info = {"type": "fin", "generation": g, "validation": round(v, 2)}
+        if v > self.etat.meilleure_validation or not os.path.exists(self.chemin("meilleur_modele.pt")):
+            self.etat.meilleure_validation = max(v, self.etat.meilleure_validation)
+            donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.pop[0], generation=g, validation=v,
+                                  mode="hybride" if self.cfg.depart else "genetique")
+            info["nouveau_record"] = True
+        journal(info)
