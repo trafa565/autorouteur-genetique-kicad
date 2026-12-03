@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autorouteur, essais</title>
+<style>
+:root {
+  --fond: #f6f7f9; --carte: #ffffff; --texte: #1d232b; --doux: #5f6b7a; --bord: #dde2e8;
+  --accent: #2563c9; --accent-doux: #e6eefb; --sur-accent: #ffffff; --ok: #1e8a4c; --alerte: #b42318; --attente: #a86200;
+  --s1: #2563c9; --s2: #d9480f; --s3: #2b8a3e; --s4: #862e9c; --s5: #0b7285; --s6: #c2255c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fond: #12161b; --carte: #1a2027; --texte: #e6e9ee; --doux: #98a3b3; --bord: #2b333d;
+    --accent: #6ea0f7; --accent-doux: #1f2c40; --sur-accent: #0b1220; --ok: #4cc27b; --alerte: #f0776b; --attente: #e0a03a;
+    --s1: #6ea0f7; --s2: #ff8a4c; --s3: #5fce76; --s4: #c77ddf; --s5: #3fc1d4; --s6: #f06595;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, "Segoe UI", sans-serif; background: var(--fond); color: var(--texte); }
+header { display: flex; align-items: center; gap: 16px; padding: 10px 18px; border-bottom: 1px solid var(--bord); background: var(--carte); }
+header h1 { font-size: 17px; margin: 0; }
+header .gpu { color: var(--doux); font-size: 13px; }
+main { display: grid; grid-template-columns: 300px 1fr; min-height: calc(100vh - 49px); }
+aside { border-right: 1px solid var(--bord); padding: 12px; background: var(--carte); overflow-y: auto; }
+section.contenu { padding: 16px 20px; overflow: auto; min-width: 0; }
+button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--bord); background: var(--carte); color: var(--texte); cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button.principal { background: var(--accent); border-color: var(--accent); color: var(--sur-accent); font-weight: 600; }
+button.danger { color: var(--alerte); }
+button:disabled { opacity: .5; cursor: default; }
+input, select { font: inherit; padding: 5px 7px; border: 1px solid var(--bord); border-radius: 6px; background: var(--fond); color: var(--texte); }
+input[type=number] { width: 110px; }
+.essai { border: 1px solid var(--bord); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; cursor: pointer; display: grid; grid-template-columns: auto 1fr auto; gap: 2px 8px; align-items: center; }
+.essai.choisi { border-color: var(--accent); background: var(--accent-doux); }
+.essai .nom { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.essai .detail { grid-column: 2 / 4; color: var(--doux); font-size: 12px; }
+.badge { font-size: 11px; padding: 1px 6px; border-radius: 10px; border: 1px solid var(--bord); color: var(--doux); }
+.point { width: 9px; height: 9px; border-radius: 50%; background: var(--bord); display: inline-block; margin-right: 5px; }
+.point.marche { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
+.point.attente { background: var(--attente); }
+.bloc { background: var(--carte); border: 1px solid var(--bord); border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }
+.bloc h2 { font-size: 15px; margin: 0 0 10px; }
+.bloc h3 { font-size: 13px; margin: 14px 0 6px; color: var(--doux); text-transform: uppercase; letter-spacing: .03em; }
+.chiffres { display: flex; flex-wrap: wrap; gap: 10px 28px; }
+.chiffres div b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+.chiffres div span { color: var(--doux); font-size: 12px; }
+.ligne { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: end; margin-bottom: 10px; }
+.ligne label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--doux); }
+.ligne label.case { flex-direction: row; align-items: center; gap: 6px; color: var(--texte); font-size: 14px; }
+.aide { color: var(--doux); font-size: 12.5px; margin: 4px 0 10px; max-width: 760px; }
+.modes { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.modes label { border: 1px solid var(--bord); border-radius: 8px; padding: 8px 12px; cursor: pointer; max-width: 260px; }
+.modes label:has(input:checked) { border-color: var(--accent); background: var(--accent-doux); }
+.modes small { display: block; color: var(--doux); }
+.graphe { width: 100%; height: 260px; display: block; }
+.graphe text { fill: var(--doux); font-size: 11px; }
+.legende { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--doux); margin-top: 4px; }
+.legende i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--bord); font-size: 13px; }
+th { color: var(--doux); font-weight: 500; }
+pre { background: var(--fond); border: 1px solid var(--bord); border-radius: 6px; padding: 8px; font-size: 12px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.erreur { color: var(--alerte); }
+.vue-carte { display: grid; grid-template-columns: 1fr 280px; gap: 12px; }
+.plateau { background: #0e1216; border-radius: 8px; width: 100%; height: 560px; display: block; cursor: grab; touch-action: none; }
+.liste-ex { max-height: 560px; overflow-y: auto; border: 1px solid var(--bord); border-radius: 8px; }
+.liste-ex div { padding: 5px 9px; border-bottom: 1px solid var(--bord); cursor: pointer; display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+.liste-ex div.choisi { background: var(--accent-doux); }
+.liste-ex div span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vide { color: var(--doux); padding: 30px 0; text-align: center; }
+.onglets { display: flex; gap: 6px; margin-bottom: 14px; }
+.onglets button.actif { background: var(--accent-doux); border-color: var(--accent); }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } aside { border-right: 0; border-bottom: 1px solid var(--bord); } .vue-carte { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Autorouteur, essais d'entraînement</h1>
+  <span class="gpu" id="gpu"></span>
+</header>
+<main>
+  <aside>
+    <button class="principal" style="width:100%;margin-bottom:12px" onclick="montrerFormulaire()">+ Nouvel essai</button>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <b>Essais</b>
+      <button id="btnComparer" onclick="montrerComparaison()" disabled>Comparer (0)</button>
+    </div>
+    <div class="aide" style="margin:0 0 8px">Cochez plusieurs essais pour les comparer.</div>
+    <div id="liste"></div>
+  </aside>
+  <section class="contenu" id="contenu"><div class="vide">Chargement...</div></section>
+</main>
+
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const fr = (v, n = 1) => v == null ? "–" : Number(v).toLocaleString("fr-FR", {minimumFractionDigits: n, maximumFractionDigits: n});
+const COULEURS = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6"].map(v => getComputedStyle(document.documentElement).getPropertyValue(v).trim());
+const COUCHES = {"F.Cu": "#d64545", "In1.Cu": "#d9a52b", "In2.Cu": "#3fb37f", "B.Cu": "#4a7fe0"};
+const NOMS_MODES = {genetique: "génétique", imitation: "imitation", hybride: "hybride"};
+
+let INFOS = null, ESSAIS = [], vue = {type: "vide"}, coches = new Set(), MESURES = {};
+
+async function api(chemin, corps) {
+  const r = await fetch(chemin, corps ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(corps)} : {});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.erreur || r.statusText);
+  return j;
+}
+
+// ------------------------------------------------------------------ liste des essais
+async function rafraichir() {
+  try { ESSAIS = await api("/api/essais"); } catch (e) { return; }
+  const liste = $("#liste");
+  if (!ESSAIS.length) { liste.innerHTML = '<div class="aide">Aucun essai pour l\'instant.</div>'; }
+  else liste.innerHTML = ESSAIS.slice().sort((a, b) => (b.debut || 1e12) - (a.debut || 1e12)).map(e => {
+    const etat = e.en_attente ? "attente" : e.en_cours ? "marche" : "";
+    const t = e.tache;
+    const sous = e.en_attente ? `imitation en cours (${esc(t?.dossier || e.nom + "-imitation")})`
+      : `${e.mode === "imitation" ? "lot" : "génération"} ${e.iteration ?? 0} · ${fr(e.heures, 2)} h` + (t?.erreur ? ' · <span class="erreur">erreur</span>' : "");
+    return `<div class="essai ${vue.essai === e.nom ? "choisi" : ""}" data-nom="${esc(e.nom)}">
+      <input type="checkbox" ${coches.has(e.nom) ? "checked" : ""} ${e.en_attente ? "disabled" : ""} title="Comparer">
+      <span class="nom"><span class="point ${etat}"></span>${esc(e.nom)}</span>
+      <span class="badge">${NOMS_MODES[e.mode] || esc(e.mode)}</span>
+      <span class="detail">meilleure note ${fr(e.meilleure)} · ${sous}</span></div>`;
+  }).join("");
+  liste.querySelectorAll(".essai").forEach(el => {
+    const nom = el.dataset.nom;
+    el.querySelector("input").onclick = ev => { ev.stopPropagation(); ev.target.checked ? coches.add(nom) : coches.delete(nom); majBoutonComparer(); };
+    el.onclick = () => { if (!ESSAIS.find(e => e.nom === nom)?.en_attente) montrerEssai(nom); };
+  });
+  majBoutonComparer();
+  if (vue.type === "essai") majEssai();
+  if (vue.type === "comparaison") majComparaison();
+}
+function majBoutonComparer() {
+  const b = $("#btnComparer"); b.textContent = `Comparer (${coches.size})`; b.disabled = coches.size < 2;
+}
+
+async function chargerMesures(nom) {
+  const m = MESURES[nom] || (MESURES[nom] = []);
+  try {
+    const r = await api(`/api/mesures?essai=${encodeURIComponent(nom)}&depuis=${m.length}`);
+    if (r.total < m.length) { MESURES[nom] = []; return chargerMesures(nom); }
+    m.push(...r.mesures);
+  } catch (e) {}
+  return MESURES[nom];
+}
+
+// ------------------------------------------------------------------ graphe SVG
+function reduire(pts, n = 500) {
+  if (pts.length <= n) return pts;
+  const pas = pts.length / n, out = [];
+  for (let i = 0; i < n; i++) {
+    const bloc = pts.slice(Math.floor(i * pas), Math.floor((i + 1) * pas));
+    out.push([bloc.reduce((s, p) => s + p[0], 0) / bloc.length, bloc.reduce((s, p) => s + p[1], 0) / bloc.length]);
+  }
+  return out;
+}
+function graphe(el, series, {titreX = "", titreY = "", lignes = []} = {}) {
+  const W = el.clientWidth || 700, H = 260, g = 48, d = 14, h = 12, b = 34;
+  const tous = series.flatMap(s => s.pts).concat(lignes.map(l => [null, l.y]));
+  if (!series.some(s => s.pts.length)) { el.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">Pas encore de mesures</text>`; return; }
+  let x0 = Math.min(...series.flatMap(s => s.pts.map(p => p[0]))), x1 = Math.max(...series.flatMap(s => s.pts.map(p => p[0])));
+  let y0 = Math.min(...tous.map(p => p[1])), y1 = Math.max(...tous.map(p => p[1]));
+  if (x1 === x0) x1 = x0 + 1;
+  const marge = (y1 - y0) * 0.08 || 1; y0 -= marge; y1 += marge;
+  const X = x => g + (x - x0) / (x1 - x0) * (W - g - d), Y = y => h + (1 - (y - y0) / (y1 - y0)) * (H - h - b);
+  const grad = (a, z, n) => { const p = Math.pow(10, Math.floor(Math.log10((z - a) / n))); const s = [1, 2, 5, 10].map(k => k * p).find(k => (z - a) / k <= n); const o = []; for (let v = Math.ceil(a / s) * s; v <= z + s * 1e-9; v += s) o.push(+v.toFixed(6)); o.dec = Math.max(0, -Math.floor(Math.log10(s) + 1e-9)); return o; };
+  let s = "";
+  const gy = grad(y0, y1, 5), gx = grad(x0, x1, 7);
+  for (const v of gy) s += `<line x1="${g}" x2="${W - d}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" stroke-opacity=".12"/><text x="${g - 6}" y="${Y(v) + 4}" text-anchor="end">${fr(v, gy.dec)}</text>`;
+  for (const v of gx) s += `<text x="${X(v)}" y="${H - b + 16}" text-anchor="middle">${fr(v, gx.dec)}</text>`;
+  s += `<text x="${W - d}" y="${H - 4}" text-anchor="end">${esc(titreX)}</text><text x="4" y="${h - 2}">${esc(titreY)}</text>`;
+  for (const l of lignes) s += `<line x1="${g}" x2="${W - d}" y1="${Y(l.y)}" y2="${Y(l.y)}" stroke="${l.couleur}" stroke-dasharray="5 4" stroke-width="1.5"/>`;
+  for (const se of series) {
+    const pts = reduire(se.pts);
+    if (!pts.length) continue;
+    if (se.points) s += pts.map(p => `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="2.6" fill="${se.couleur}"/>`).join("");
+    s += `<polyline fill="none" stroke="${se.couleur}" stroke-width="${se.epais || 1.8}" stroke-opacity="${se.opacite || 1}" stroke-linejoin="round" points="${pts.map(p => X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join(" ")}"/>`;
+  }
+  el.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  el.innerHTML = s;
+  el.style.color = "var(--texte)";
+}
+function lisser(pts) {
+  const k = Math.max(1, Math.round(pts.length / 40)), out = [];
+  let somme = 0;
+  for (let i = 0; i < pts.length; i++) { somme += pts[i][1]; if (i >= k) somme -= pts[i - k][1]; out.push([pts[i][0], somme / Math.min(i + 1, k)]); }
+  return out;
+}
+const brutEtLisse = (pts, couleur) => [{pts, couleur, opacite: .22, epais: 1}, {pts: lisser(pts), couleur, epais: 2.2}];
+const legende = items => `<div class="legende">${items.map(i => `<span><i style="background:${i.couleur};${i.tirets ? "background:repeating-linear-gradient(90deg," + i.couleur + " 0 5px,transparent 5px 8px)" : ""}"></i>${esc(i.nom)}</span>`).join("")}</div>`;
+
+// ------------------------------------------------------------------ formulaire
+function montrerFormulaire() {
+  vue = {type: "formulaire"}; rafraichir();
+  const G = INFOS.defauts.genetique, I = INFOS.defauts.imitation;
+  const n = new Date(), nom = `essai-${n.getFullYear()}${String(n.getMonth() + 1).padStart(2, "0")}${String(n.getDate()).padStart(2, "0")}-${String(n.getHours()).padStart(2, "0")}${String(n.getMinutes()).padStart(2, "0")}`;
+  const avecModele = ESSAIS.filter(e => e.modele);
+  $("#contenu").innerHTML = `
+  <div class="bloc"><h2>Nouvel essai</h2>
+    <div class="ligne"><label>Nom de l'essai<input id="f_nom" value="${nom}" size="30"></label></div>
+    <div class="aide">Un nom déjà utilisé reprend l'essai là où il s'était arrêté.</div>
+    <div class="modes">
+      <label><input type="radio" name="mode" value="hybride" checked> <b>Hybride</b><small>Imitation de vos pistes, puis affinage génétique. Conseillé.</small></label>
+      <label><input type="radio" name="mode" value="genetique"> <b>Génétique</b><small>Uniquement l'algorithme génétique, en partant de zéro.</small></label>
+      <label><input type="radio" name="mode" value="imitation"> <b>Imitation</b><small>Uniquement l'apprentissage supervisé sur vos pistes.</small></label>
+    </div>
+
+    <h3>Durée</h3>
+    <div class="ligne" id="d_imi"><label>Imitation (minutes)<input type="number" id="f_duree_imitation" value="60" min="1"></label></div>
+    <div class="ligne">
+      <label><span id="t_duree">Affinage génétique (minutes)</span><input type="number" id="f_duree" value="120" min="1"></label>
+      <label>ou jusqu'à (HH:MM)<input id="f_jusqua" placeholder="06:00" size="6"></label>
+    </div>
+
+    <h3>Données et vision</h3>
+    <div class="ligne">
+      <label>Vision du réseau<select id="f_vision">${INFOS.visions.map(v => `<option value="${v.nom}">${esc(v.description)}</option>`).join("")}</select></label>
+    </div>
+    <div class="ligne">
+      <label>Carte d'évaluation (jamais vue à l'entraînement)<select id="f_carte"><option value="auto">automatique (carte de taille moyenne)</option>${INFOS.cartes.map(c => `<option>${esc(c)}</option>`).join("")}</select></label>
+      <label>Longueur max des pistes (mm)<input type="number" id="f_longueur" value="${G.longueur_max_mm}" step="5" min="1"></label>
+      <label>Calcul sur<select id="f_appareil"><option value="">automatique</option><option value="cuda">carte graphique (cuda)</option><option value="cpu">processeur</option></select></label>
+      <label class="case"><input type="checkbox" id="f_aug" checked> Rotations et miroirs (×8)</label>
+    </div>
+    <div class="aide">Pour comparer des essais entre eux, gardez la même carte d'évaluation.</div>
+
+    <div id="s_imi"><h3>Imitation</h3>
+    <div class="ligne">
+      <label>Exercices par lot<input type="number" id="f_exi" value="${I.exercices_par_lot}" min="1"></label>
+      <label>Taux d'apprentissage<input type="number" id="f_taux" value="${I.taux_apprentissage}" step="0.0001" min="0"></label>
+      <label>Part max jouée par le réseau (DAgger)<input type="number" id="f_dagger" value="${I.dagger_max}" step="0.05" min="0" max="1"></label>
+    </div></div>
+
+    <div id="s_gen"><h3>Algorithme génétique</h3>
+    <div class="ligne">
+      <label>Population<input type="number" id="f_pop" value="${G.population}" min="4"></label>
+      <label>Exercices par génération<input type="number" id="f_exg" value="${G.exercices_par_generation}" min="1"></label>
+      <label>Force de mutation<input type="number" id="f_mut" value="${G.mutation_initiale}" step="0.005" min="0"></label>
+      <label>Part de l'élite<input type="number" id="f_elite" value="${G.part_elite}" step="0.01" min="0" max="1"></label>
+      <label>Part des parents<input type="number" id="f_parents" value="${G.part_parents}" step="0.05" min="0" max="1"></label>
+    </div>
+    <div class="ligne" id="d_depart"><label>Partir du meilleur modèle d'un essai<select id="f_depart"><option value="">non, partir de zéro</option>${avecModele.map(e => `<option>${esc(e.nom)}</option>`).join("")}</select></label></div>
+    </div>
+
+    <div class="ligne" style="margin-top:14px"><button class="principal" onclick="lancer()">Lancer l'essai</button><span id="f_msg"></span></div>
+  </div>`;
+  const majMode = () => {
+    const m = $("input[name=mode]:checked").value;
+    $("#d_imi").style.display = m === "hybride" ? "" : "none";
+    $("#s_imi").style.display = m === "genetique" ? "none" : "";
+    $("#s_gen").style.display = m === "imitation" ? "none" : "";
+    $("#d_depart").style.display = m === "genetique" ? "" : "none";
+    $("#t_duree").textContent = m === "hybride" ? "Affinage génétique (minutes)" : "Durée (minutes)";
+  };
+  document.querySelectorAll("input[name=mode]").forEach(r => r.onchange = majMode); majMode();
+}
+async function lancer() {
+  const v = id => $(id).value;
+  const p = {nom: v("#f_nom"), mode: $("input[name=mode]:checked").value, duree_imitation: v("#f_duree_imitation"),
+    duree: v("#f_duree"), jusqua: v("#f_jusqua").trim(), vision: v("#f_vision"), carte_evaluation: v("#f_carte"),
+    longueur_max: v("#f_longueur"), appareil: v("#f_appareil"), augmentation: $("#f_aug").checked,
+    exercices_imitation: v("#f_exi"), taux: v("#f_taux"), dagger: v("#f_dagger"),
+    population: v("#f_pop"), exercices: v("#f_exg"), mutation: v("#f_mut"), elite: v("#f_elite"), parents: v("#f_parents"),
+    depart: p_mode() === "genetique" ? v("#f_depart") : ""};
+  function p_mode() { return $("input[name=mode]:checked").value; }
+  try {
+    await api("/api/lancer", p);
+    $("#f_msg").textContent = "Lancé.";
+    setTimeout(async () => { await rafraichir(); const nom = p.mode === "hybride" ? p.nom + "-imitation" : p.nom; if (ESSAIS.find(e => e.nom === nom)) montrerEssai(nom); }, 2500);
+  } catch (e) { $("#f_msg").innerHTML = `<span class="erreur">${esc(e.message)}</span>`; }
+}
+
+// ------------------------------------------------------------------ un essai
+function montrerEssai(nom) {
+  vue = {type: "essai", essai: nom};
+  $("#contenu").innerHTML = `
+  <div class="bloc"><div style="display:flex;justify-content:space-between;align-items:start;gap:10px;flex-wrap:wrap">
+      <h2 id="e_titre"></h2><span id="e_boutons"></span></div>
+    <div class="chiffres" id="e_chiffres"></div><div id="e_reglages" class="aide" style="margin-top:10px"></div></div>
+  <div class="bloc"><h2>Note sur la carte d'évaluation</h2>
+    <div class="aide">Moyenne de 0 à 100 sur des pistes jamais vues à l'entraînement. Plus c'est haut, plus les pistes proposées ressemblent aux vôtres.</div>
+    <svg class="graphe" id="g_val"></svg><div id="l_val"></div></div>
+  <div class="bloc"><h2 id="t_ent">Entraînement</h2><div class="aide" id="a_ent"></div><svg class="graphe" id="g_ent"></svg><div id="l_ent"></div></div>
+  <div class="bloc"><h2>Pistes proposées sur la carte d'évaluation</h2>
+    <div class="aide">Calcule les pistes du meilleur modèle de l'essai et les affiche à côté des vôtres. Quelques secondes sur la carte graphique.</div>
+    <button onclick="chargerApercu()" id="b_apercu">Afficher les pistes</button><div id="apercu"></div></div>
+  <div class="bloc"><h2>Journal</h2><pre id="e_journal"></pre></div>`;
+  rafraichir();
+}
+async function majEssai() {
+  const nom = vue.essai, e = ESSAIS.find(x => x.nom === nom);
+  if (!e) return;
+  const m = await chargerMesures(nom);
+  if (vue.essai !== nom) return;
+  const imi = e.mode === "imitation";
+  $("#e_titre").innerHTML = `${esc(nom)} <span class="badge">${NOMS_MODES[e.mode] || esc(e.mode)}</span>`;
+  const t = e.tache;
+  $("#e_boutons").innerHTML = e.en_cours
+    ? `<button onclick="arreter('${esc(nom)}')">Arrêter proprement</button> <button class="danger" onclick="arreter('${esc(nom)}', true)">Forcer l'arrêt</button>`
+    : `<span class="badge">${t?.erreur ? "arrêté sur une erreur" : "terminé ou arrêté"}</span>`;
+  const derniere = m.filter(x => x.type === "generation" || x.type === "imitation").at(-1) || {};
+  const c = e.config || {};
+  $("#e_chiffres").innerHTML = [
+    ["Meilleure note", fr(e.meilleure)], ["Instinct seul", fr(e.instinct)],
+    e.depart != null ? ["Note au départ", fr(e.depart)] : null,
+    [imi ? "Lots" : "Générations", e.iteration ?? 0], ["Temps de calcul", fr(e.heures, 2) + " h"],
+    [imi ? "Précision (dernier lot)" : "Arrivées (meilleur)", imi ? fr(derniere.precision_pct) + " %" : fr(derniere.arrivee_meilleur_pct, 0) + " %"],
+  ].filter(Boolean).map(([a, b]) => `<div><b>${b}</b><span>${a}</span></div>`).join("")
+    + (t?.erreur ? `<div class="erreur" style="flex-basis:100%">${esc(t.erreur)}</div>` : "");
+  $("#e_reglages").textContent = `Vision ${c.vision || "?"} · carte d'évaluation ${c.carte_evaluation || "auto"} · pistes ≤ ${c.longueur_max_mm ?? "?"} mm · `
+    + (c.augmentation === false ? "sans augmentation" : "rotations et miroirs")
+    + (imi ? ` · ${c.exercices_par_lot} exercices par lot, taux ${c.taux_apprentissage}`
+           : ` · population ${c.population}, ${c.exercices_par_generation} exercices par génération, mutation ${c.mutation_initiale}`)
+    + (c.depart ? ` · départ : ${c.depart.split(/[\\/]/).slice(-2, -1)[0] || c.depart}` : "");
+
+  const it = x => x.generation ?? x.iteration;
+  const pas = m.filter(x => x.type === "generation" || x.type === "imitation");
+  const val = pas.filter(x => x.validation != null).map(x => [it(x), x.validation]);
+  const dep = m.find(x => x.type === "depart");
+  if (dep) val.unshift([0, dep.validation]);
+  graphe($("#g_val"), [{pts: val, couleur: COULEURS[0], points: true}], {titreX: imi ? "lot" : "génération", titreY: "note", lignes: e.instinct != null ? [{y: e.instinct, couleur: COULEURS[1]}] : []});
+  $("#l_val").innerHTML = legende([{nom: "meilleur modèle de l'essai", couleur: COULEURS[0]}, {nom: "instinct seul (aller droit vers la cible)", couleur: COULEURS[1], tirets: true}]);
+  if (imi) {
+    $("#t_ent").textContent = "Apprentissage par imitation";
+    $("#a_ent").textContent = "Perte : l'écart entre les choix du réseau et ceux de votre tracé (plus bas = mieux). Précision : part des pas où le réseau choisit la même direction que vous. Trait épais : moyenne glissante.";
+    const perte = pas.filter(x => x.perte != null).map(x => [it(x), x.perte * 100]);
+    const prec = pas.filter(x => x.precision_pct != null).map(x => [it(x), x.precision_pct]);
+    graphe($("#g_ent"), [...brutEtLisse(prec, COULEURS[2]), ...brutEtLisse(perte, COULEURS[3])], {titreX: "lot", titreY: "%"});
+    $("#l_ent").innerHTML = legende([{nom: "précision (%)", couleur: COULEURS[2]}, {nom: "perte × 100", couleur: COULEURS[3]}]);
+  } else {
+    $("#t_ent").textContent = "Algorithme génétique";
+    $("#a_ent").textContent = "Notes sur les exercices tirés à chaque génération (ils changent à chaque fois, d'où les variations). Trait épais : moyenne glissante.";
+    graphe($("#g_ent"), [...brutEtLisse(pas.map(x => [it(x), x.moyenne]), COULEURS[4]), ...brutEtLisse(pas.map(x => [it(x), x.meilleur]), COULEURS[0])], {titreX: "génération", titreY: "note"});
+    $("#l_ent").innerHTML = legende([{nom: "meilleur de la génération", couleur: COULEURS[0]}, {nom: "moyenne de la population", couleur: COULEURS[4]}]);
+  }
+  try {
+    const j = await api(`/api/journal?essai=${encodeURIComponent(nom)}`);
+    const txt = j.journal.map(l => l.replace(/ \{.*\}$/, s => { try { const o = JSON.parse(s); return " " + Object.entries(o).filter(([k]) => k !== "heure" && k !== "type").map(([k, v]) => `${k}=${v}`).join(" "); } catch (_) { return s; } })).join("\n");
+    const pre = $("#e_journal"); const enBas = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 5;
+    pre.textContent = txt + (t?.erreur || /Traceback|Error/.test(j.console.join("\n")) ? "\n\n--- console ---\n" + j.console.join("\n") : "");
+    if (enBas) pre.scrollTop = pre.scrollHeight;
+  } catch (_) {}
+}
+async function arreter(nom, forcer = false) {
+  if (forcer && !confirm("Forcer l'arrêt sans sauvegarde ? Le travail depuis la dernière sauvegarde (10 à 25 itérations) sera perdu.")) return;
+  try { await api("/api/arreter", {essai: nom, forcer}); } catch (e) { alert(e.message); }
+  rafraichir();
+}
+
+// ------------------------------------------------------------------ pistes sur la carte
+let APERCU = null, exChoisi = 0, filtre = "tous", vb = null, carteEntiere = false;
+async function chargerApercu() {
+  const b = $("#b_apercu"); b.disabled = true; b.textContent = "Calcul en cours...";
+  try {
+    APERCU = await api(`/api/apercu?essai=${encodeURIComponent(vue.essai)}`);
+    exChoisi = -1; dessinerApercu();
+    b.textContent = "Recalculer";
+  } catch (e) { $("#apercu").innerHTML = `<p class="erreur">${esc(e.message)}</p>`; b.textContent = "Afficher les pistes"; }
+  b.disabled = false;
+}
+function dessinerApercu() {
+  const A = APERCU, ex = A.exercices;
+  const ordre = ex.map((e, i) => i).filter(i => filtre === "tous" || !ex[i].arrive).sort((a, b) => ex[a].note - ex[b].note);
+  $("#apercu").innerHTML = `
+    <div class="chiffres" style="margin:12px 0"><div><b>${fr(A.note)}</b><span>note moyenne (${ex.length} pistes de ${esc(A.carte)})</span></div>
+      <div><b>${fr(A.arrivee_pct, 0)} %</b><span>pistes arrivées au bon pad</span></div><div><b>${fr(A.instinct)}</b><span>instinct seul</span></div></div>
+    <div class="ligne"><label class="case"><input type="radio" name="filtre" value="tous" ${filtre === "tous" ? "checked" : ""}> toutes les pistes</label>
+      <label class="case"><input type="radio" name="filtre" value="echecs" ${filtre !== "tous" ? "checked" : ""}> seulement celles qui n'arrivent pas</label>
+      <button onclick="carteEntiere=!carteEntiere;vb=null;dessinerPlateau()">Carte entière / zoom sur la piste</button>
+      <button onclick="suivant(-1)">◀ Précédente</button><button onclick="suivant(1)">Suivante ▶</button></div>
+    <div class="vue-carte"><div><svg class="plateau" id="plateau"></svg>
+      <div class="legende"><span><i style="background:#ccc;opacity:.45;height:7px"></i>votre piste (large, pâle)</span><span><i style="background:#fff"></i>proposition de l'IA (fine, contour blanc)</span>
+      ${Object.entries(COUCHES).filter(([c]) => A.plateau.couches.includes(c)).map(([c, k]) => `<span><i style="background:${k}"></i>${c}</span>`).join("")}<span>molette : zoom · glisser : déplacer</span></div>
+      <div id="infoEx" class="aide"></div></div>
+      <div class="liste-ex"><div style="cursor:default;color:var(--doux)"><span>de la moins bonne à la meilleure</span><span>note</span></div>${ordre.map(i => `<div data-i="${i}" class="${i === exChoisi ? "choisi" : ""}"><span>${esc(ex[i].net || "piste " + ex[i].index)} · ${fr(ex[i].longueur)} mm</span><span>${ex[i].arrive ? "" : "✗ "}${fr(ex[i].note, 0)}</span></div>`).join("") || '<div>Aucune</div>'}</div></div>`;
+  document.querySelectorAll("input[name=filtre]").forEach(r => r.onchange = () => { filtre = r.value; dessinerApercu(); });
+  document.querySelectorAll(".liste-ex div[data-i]").forEach(d => d.onclick = () => { exChoisi = +d.dataset.i; vb = null; dessinerApercu(); });
+  if (!ordre.includes(exChoisi) && ordre.length) { exChoisi = ordre[0]; vb = null; return dessinerApercu(); }
+  dessinerPlateau(); interactions();
+}
+function suivant(sens) {
+  const els = [...document.querySelectorAll(".liste-ex div[data-i]")].map(d => +d.dataset.i);
+  const k = els.indexOf(exChoisi); if (!els.length) return;
+  exChoisi = els[(k + sens + els.length) % els.length]; vb = null; dessinerApercu();
+  document.querySelector(".liste-ex div.choisi")?.scrollIntoView({block: "nearest"});
+}
+function chemins(path, attrs) {
+  // découpe un tracé [[x, y, couche], ...] en morceaux par couche, avec un rond à chaque via
+  let s = "", morceau = [], couche = null;
+  const fin = () => { if (morceau.length > 1) s += `<polyline points="${morceau.map(p => p[0] + "," + p[1]).join(" ")}" ${attrs(couche)}/>`; };
+  for (const p of path) {
+    if (p[2] !== couche) { fin(); if (couche !== null) s += `<circle cx="${p[0]}" cy="${p[1]}" r="0.3" fill="none" stroke="#fff" stroke-width="0.08"/>`; morceau = morceau.length ? [morceau.at(-1).slice(0, 2).concat(p[2])] : []; couche = p[2]; }
+    morceau.push(p);
+  }
+  fin();
+  return s;
+}
+function dessinerPlateau() {
+  const A = APERCU, P = A.plateau, ex = A.exercices[exChoisi]; if (!ex) return;
+  const cache = new Set(ex.segments), cacheV = new Set(ex.vias);
+  const ordreC = ["B.Cu", "In2.Cu", "In1.Cu", "F.Cu"];
+  let s = "";
+  if (P.contour) s += `<rect x="${P.contour[0]}" y="${P.contour[1]}" width="${P.contour[2] - P.contour[0]}" height="${P.contour[3] - P.contour[1]}" fill="#161c22" stroke="#d8c26b" stroke-width="0.15"/>`;
+  for (const c of ordreC) s += P.pistes.filter(t => t[5] === c && !cache.has(t[6])).map(t => `<line x1="${t[0]}" y1="${t[1]}" x2="${t[2]}" y2="${t[3]}" stroke="${COUCHES[c] || "#888"}" stroke-width="${t[4]}" stroke-linecap="round" opacity=".35"/>`).join("");
+  s += P.pads.map(p => { const r = p[5] === "circle" || p[5] === "oval" ? Math.min(p[2], p[3]) / 2 : p[5] === "roundrect" ? p[7] : 0;
+    return `<rect x="${-p[2] / 2}" y="${-p[3] / 2}" width="${p[2]}" height="${p[3]}" rx="${r}" transform="translate(${p[0]} ${p[1]}) rotate(${-p[4]})" fill="${p[6] === "*" ? "#b8a24a" : COUCHES[p[6]] || "#888"}" opacity=".6"/>`; }).join("");
+  s += P.vias.filter(v => !cacheV.has(v[3])).map(v => `<circle cx="${v[0]}" cy="${v[1]}" r="${v[2] / 2}" fill="#9aa4ad" opacity=".5"/>`).join("");
+  const w = ex.largeur || 0.25;
+  s += chemins(ex.reference, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${Math.max(w * 2.2, 0.45)}" stroke-linecap="round" stroke-linejoin="round" opacity=".45"`);
+  s += chemins(ex.propose, () => `fill="none" stroke="#fff" stroke-width="${Math.max(w * 0.9, 0.2)}" stroke-linecap="round" stroke-linejoin="round"`);
+  s += chemins(ex.propose, c => `fill="none" stroke="${COUCHES[c] || "#ccc"}" stroke-width="${Math.max(w * 0.45, 0.1)}" stroke-linecap="round" stroke-linejoin="round"`);
+  const r0 = ex.reference[0], r1 = ex.reference.at(-1);
+  s += `<circle cx="${r0[0]}" cy="${r0[1]}" r="0.35" fill="none" stroke="#7cf29a" stroke-width="0.1"/><circle cx="${r1[0]}" cy="${r1[1]}" r="0.35" fill="none" stroke="#ff7b7b" stroke-width="0.1"/>`;
+  const svg = $("#plateau"); svg.innerHTML = s;
+  if (!vb) {
+    let xs, ys;
+    if (carteEntiere && P.contour) { xs = [P.contour[0], P.contour[2]]; ys = [P.contour[1], P.contour[3]]; }
+    else { const pts = ex.reference.concat(ex.propose); xs = pts.map(p => p[0]); ys = pts.map(p => p[1]); }
+    const m = carteEntiere ? 2 : 3, x0 = Math.min(...xs) - m, y0 = Math.min(...ys) - m;
+    let lw = Math.max(...xs) + m - x0, lh = Math.max(...ys) + m - y0;
+    const ratio = svg.clientWidth / svg.clientHeight || 1.6;
+    if (lw / lh < ratio) { const n = lh * ratio; vb = [x0 - (n - lw) / 2, y0, n, lh]; } else { const n = lw / ratio; vb = [x0, y0 - (n - lh) / 2, lw, n]; }
+  }
+  svg.setAttribute("viewBox", vb.join(" "));
+  $("#infoEx").textContent = `${ex.net || "piste " + ex.index} : note ${fr(ex.note)} / 100, ${ex.arrive ? "arrivée au bon pad" : "n'arrive pas au pad cible"}, longueur ${fr(ex.longueur)} mm, largeur ${fr(w, 2)} mm. Cercle vert : départ, cercle rouge : arrivée.`;
+}
+function interactions() {
+  const svg = $("#plateau"); if (!svg) return;
+  svg.onwheel = ev => { ev.preventDefault(); const r = svg.getBoundingClientRect(), f = ev.deltaY > 0 ? 1.2 : 1 / 1.2;
+    const mx = vb[0] + (ev.clientX - r.left) / r.width * vb[2], my = vb[1] + (ev.clientY - r.top) / r.height * vb[3];
+    vb = [mx - (mx - vb[0]) * f, my - (my - vb[1]) * f, vb[2] * f, vb[3] * f]; svg.setAttribute("viewBox", vb.join(" ")); };
+  let tire = null;
+  svg.onpointerdown = ev => { tire = [ev.clientX, ev.clientY, vb.slice()]; svg.setPointerCapture(ev.pointerId); svg.style.cursor = "grabbing"; };
+  svg.onpointermove = ev => { if (!tire) return; const r = svg.getBoundingClientRect();
+    vb = [tire[2][0] - (ev.clientX - tire[0]) / r.width * vb[2], tire[2][1] - (ev.clientY - tire[1]) / r.height * vb[3], vb[2], vb[3]]; svg.setAttribute("viewBox", vb.join(" ")); };
+  svg.onpointerup = () => { tire = null; svg.style.cursor = "grab"; };
+}
+
+// ------------------------------------------------------------------ comparaison
+let axeComparaison = "heures";
+function montrerComparaison() {
+  vue = {type: "comparaison"};
+  $("#contenu").innerHTML = `
+  <div class="bloc"><h2>Comparaison des essais</h2>
+    <div class="aide">La note de chaque essai sur la carte d'évaluation. Comparez de préférence des essais qui ont la même carte d'évaluation (colonne « carte »).</div>
+    <div class="onglets"><button data-axe="heures">selon le temps de calcul</button><button data-axe="iterations">selon les générations ou lots</button></div>
+    <svg class="graphe" id="g_cmp" style="height:320px"></svg><div id="l_cmp"></div></div>
+  <div class="bloc"><table id="t_cmp"></table></div>`;
+  document.querySelectorAll(".onglets button").forEach(b => b.onclick = () => { axeComparaison = b.dataset.axe; majComparaison(); });
+  rafraichir();
+}
+async function majComparaison() {
+  const noms = [...coches].filter(n => ESSAIS.find(e => e.nom === n));
+  await Promise.all(noms.map(chargerMesures));
+  if (vue.type !== "comparaison") return;
+  document.querySelectorAll(".onglets button").forEach(b => b.classList.toggle("actif", b.dataset.axe === axeComparaison));
+  const series = noms.map((n, i) => {
+    // hybride : l'affinage commence après le temps passé en imitation
+    const dep = (ESSAIS.find(e => e.nom === n)?.config?.depart || "").split(/[\\/]/).slice(-2, -1)[0];
+    let t = axeComparaison === "heures" ? (ESSAIS.find(e => e.nom === dep)?.heures || 0) * 3600 : 0; const pts = [];
+    for (const x of MESURES[n] || []) {
+      if (x.type === "depart") pts.push([axeComparaison === "heures" ? t / 3600 : 0, x.validation]);
+      if (x.type !== "generation" && x.type !== "imitation") continue;
+      t += x.duree_s || 0;
+      if (x.validation != null) pts.push([axeComparaison === "heures" ? t / 3600 : (x.generation ?? x.iteration), x.validation]);
+    }
+    return {pts, couleur: COULEURS[i % COULEURS.length], points: true, nom: n};
+  });
+  const inst = ESSAIS.find(e => noms.includes(e.nom) && e.instinct != null)?.instinct;
+  graphe($("#g_cmp"), series, {titreX: axeComparaison === "heures" ? "heures de calcul" : "génération ou lot", titreY: "note", lignes: inst != null ? [{y: inst, couleur: "#888"}] : []});
+  $("#l_cmp").innerHTML = legende(series.map(s => ({nom: s.nom, couleur: s.couleur})).concat(inst != null ? [{nom: "instinct seul", couleur: "#888", tirets: true}] : []));
+  $("#t_cmp").innerHTML = `<tr><th></th><th>essai</th><th>mode</th><th>vision</th><th>carte</th><th>meilleure note</th><th>générations / lots</th><th>temps</th><th>réglages</th></tr>` +
+    noms.map((n, i) => { const e = ESSAIS.find(x => x.nom === n), c = e.config || {};
+      return `<tr><td><span class="point" style="background:${series[i].couleur}"></span></td><td>${esc(n)}</td><td>${NOMS_MODES[e.mode] || esc(e.mode)}</td><td>${esc(c.vision)}</td><td>${esc(c.carte_evaluation)}</td>
+        <td><b>${fr(e.meilleure)}</b></td><td>${e.iteration ?? 0}</td><td>${fr(e.heures, 2)} h</td>
+        <td style="color:var(--doux)">${e.mode === "imitation" ? `lot ${c.exercices_par_lot}, taux ${c.taux_apprentissage}` : `pop. ${c.population}, ${c.exercices_par_generation} ex., mut. ${c.mutation_initiale}`}${c.augmentation === false ? ", sans augm." : ""}</td></tr>`; }).join("");
+}
+
+// ------------------------------------------------------------------ démarrage
+(async () => {
+  try { INFOS = await api("/api/infos"); }
+  catch (e) { $("#contenu").innerHTML = `<p class="erreur">${esc(e.message)}</p>`; return; }
+  $("#gpu").textContent = INFOS.cuda ? `Carte graphique : ${INFOS.gpu}` : "Pas de carte graphique détectée : calcul sur le processeur (lent)";
+  await rafraichir();
+  if (!INFOS.cartes.length) $("#contenu").innerHTML = `<div class="bloc"><h2>Aucune donnée</h2><p>Lancez d'abord l'extraction de vos cartes :</p><pre>python -m autorouteur.extraire C:\\chemin\\vers\\mes_cartes --sortie donnees</pre></div>`;
+  else if (ESSAIS.length) montrerEssai(ESSAIS.filter(e => !e.en_attente).sort((a, b) => (b.debut || 0) - (a.debut || 0))[0].nom);
+  else montrerFormulaire();
+  setInterval(rafraichir, 4000);
+  window.onresize = () => { if (vue.type === "essai") majEssai(); if (vue.type === "comparaison") majComparaison(); };
+})();
+</script>
+</body>
+</html>

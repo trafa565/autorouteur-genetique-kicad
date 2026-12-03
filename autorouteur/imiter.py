@@ -1,0 +1,59 @@
+"""Lance l'apprentissage par imitation (1re étape du mode hybride).
+
+Exemple (PowerShell, depuis le dossier du projet) :
+    python -m autorouteur.imiter --donnees donnees --modeles essais\\imitation --duree 120
+
+Le meilleur réseau (sur la carte d'évaluation) est enregistré dans <modeles>\\meilleur_modele.pt.
+Pour l'affiner ensuite par algorithme génétique :
+    python -m autorouteur.entrainer --modeles essais\\hybride --depart essais\\imitation\\meilleur_modele.pt
+"""
+import argparse
+import sys
+from dataclasses import asdict
+
+from . import commun, donnees, imitation
+
+
+def parser():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--donnees", default="donnees")
+    ap.add_argument("--modeles", default="essais/imitation")
+    ap.add_argument("--duree", type=float, default=10, help="durée en minutes (si --jusqua n'est pas donné)")
+    ap.add_argument("--jusqua", help="heure de fin, ex. 06:00")
+    ap.add_argument("--exercices", type=int, help="exercices par lot (défaut 32)")
+    ap.add_argument("--taux", type=float, help="taux d'apprentissage (défaut 0,001)")
+    ap.add_argument("--dagger", type=float, help="part max des pas joués par le réseau lui-même (défaut 0,5)")
+    ap.add_argument("--longueur-max", type=float, help="longueur max des pistes (mm, défaut 30)")
+    ap.add_argument("--vision", help="3vues (défaut), unique_025, unique_01, 3vues_xl, precis")
+    ap.add_argument("--carte-evaluation", default="auto", help="carte gardée de côté (défaut : automatique)")
+    ap.add_argument("--sans-augmentation", action="store_true", help="pas de rotations ni de miroirs")
+    ap.add_argument("--appareil", help="cuda ou cpu (par défaut : cuda si disponible)")
+    return ap
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    cfg = imitation.ConfigImitation()
+    for attr, val in (("exercices_par_lot", args.exercices), ("taux_apprentissage", args.taux),
+                      ("dagger_max", args.dagger), ("longueur_max_mm", args.longueur_max), ("vision", args.vision)):
+        if val is not None:
+            setattr(cfg, attr, val)
+    cfg.carte_evaluation = args.carte_evaluation
+    cfg.augmentation = not args.sans_augmentation
+
+    journal = commun.Journal(args.modeles)
+    commun.ecrire_config(args.modeles, "imitation", asdict(cfg))
+    d = donnees.Donnees(args.donnees, cfg.carte_evaluation, cfg.longueur_max_mm, cfg.augmentation)
+    imi = imitation.Imitateur(d, args.modeles, cfg, args.appareil)
+    journal(f"Reprise au lot {imi.etat.iteration}")
+    try:
+        imi.entrainer(commun.fin_epoch(args.duree, args.jusqua), journal)
+    except KeyboardInterrupt:
+        journal("Arrêt demandé : sauvegarde...")
+        imi.sauver()
+    journal("Fin de la session d'imitation.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

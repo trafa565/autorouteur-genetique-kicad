@@ -1,0 +1,15 @@
+# Vos cartes ne doivent jamais partir sur GitHub
+*.kicad_pcb
+*.kicad_pro
+*.kicad_sch
+*.kicad_prl
+*-backups/
+# Données générées, modèles et rapports (restent sur votre PC)
+donnees/
+modeles/
+rapports/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+essais/

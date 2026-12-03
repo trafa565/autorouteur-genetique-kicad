@@ -1,0 +1,198 @@
+"""Données d'entraînement communes aux deux modes (génétique et imitation).
+
+* Chargement des exercices et des cartes.
+* Une carte entière est gardée de côté pour l'évaluation : jamais vue à l'entraînement,
+  la même pour tous les modes, pour comparer directement les essais.
+* Augmentation ×8 : chaque carte peut être tournée de 0°, 90°, 180° ou 270°, avec ou sans
+  miroir. Huit variantes par carte sans rien router de plus.
+* Évaluation commune : note moyenne d'un réseau sur la carte d'évaluation.
+"""
+import copy
+import gzip
+import json
+import math
+import os
+import random
+
+import torch
+
+from . import pcb, reseau, simulateur as sim
+
+NB_VARIANTES = 8
+
+
+# ===================================================================== augmentation
+
+def _transforme_point(x, y, k):
+    """Variante k (0..7) : k % 4 quarts de tour (sens trigonométrique à l'écran), miroir si k >= 4."""
+    if k >= 4:
+        x = -x
+    for _ in range(k % 4):
+        x, y = y, -x       # quart de tour à l'écran (axe Y vers le bas)
+    return x, y
+
+
+def _transforme_angle(a, k):
+    if k >= 4:
+        a = -a
+    return a + 90.0 * (k % 4)
+
+
+def transformer_carte(board, k):
+    """Copie de la carte tournée / retournée selon la variante k."""
+    if k == 0:
+        return board
+    b = copy.deepcopy(board)
+    for s in b.segments:
+        s.x1, s.y1 = _transforme_point(s.x1, s.y1, k)
+        s.x2, s.y2 = _transforme_point(s.x2, s.y2, k)
+    for v in b.vias:
+        v.x, v.y = _transforme_point(v.x, v.y, k)
+    for p in b.pads:
+        p.x, p.y = _transforme_point(p.x, p.y, k)
+        p.angle = _transforme_angle(p.angle, k)
+    for ko in b.keepouts:
+        ko.polygon = [_transforme_point(x, y, k) for x, y in ko.polygon]
+    if b.outline:
+        x0, y0, x1, y1 = b.outline
+        pts = [_transforme_point(x, y, k) for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
+        b.outline = (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
+    b.name = f"{board.name}#v{k}"
+    return b
+
+
+def transformer_exercice(ex, k):
+    if k == 0:
+        return ex
+    e = dict(ex)
+    e["path"] = [list(_transforme_point(p[0], p[1], k)) + [p[2]] for p in ex["path"]]
+    for cle in ("start", "end"):
+        d = dict(ex[cle])
+        d["x"], d["y"] = _transforme_point(d["x"], d["y"], k)
+        e[cle] = d
+    return e
+
+
+# ===================================================================== données
+
+class Donnees:
+    """Exercices de toutes les cartes, découpés en entraînement / évaluation."""
+
+    def __init__(self, dossier, carte_evaluation="auto", longueur_max_mm=30.0, augmentation=True):
+        self.boards = {}
+        self.exos = {}
+        self.augmentation = augmentation
+        rep = os.path.join(dossier, "exercices")
+        for f in sorted(os.listdir(rep)):
+            if not f.endswith(".json.gz"):
+                continue
+            with gzip.open(os.path.join(rep, f), "rt", encoding="utf-8") as fh:
+                d = json.load(fh)
+            key = f[:-len(".json.gz")]
+            if not os.path.exists(d["fichier"]):
+                print(f"  ! carte introuvable pour {key} : {d['fichier']} (ignorée)")
+                continue
+            self.boards[key] = d["fichier"]
+            self.exos[key] = d["exercices"]
+        if not self.boards:
+            raise RuntimeError(f"Aucune carte trouvée dans {rep}")
+
+        def ok(e):
+            return e.get("utilisable", True) and len(e["path"]) >= 2 and e["length"] <= longueur_max_mm
+
+        compte = {k: sum(ok(e) for e in v) for k, v in self.exos.items()}
+        if carte_evaluation in (None, "", "auto"):
+            # Par défaut : la carte de taille moyenne (médiane du nombre d'exercices)
+            tri = sorted(compte, key=lambda k: (compte[k], k))
+            carte_evaluation = tri[len(tri) // 2] if len(tri) > 1 else None
+        elif carte_evaluation not in self.boards:
+            raise ValueError(f"Carte d'évaluation inconnue : {carte_evaluation}. Cartes : {', '.join(self.boards)}")
+        self.carte_evaluation = carte_evaluation
+        self.train, self.eval = [], []
+        for k, v in self.exos.items():
+            for e in v:
+                if ok(e):
+                    (self.eval if k == carte_evaluation else self.train).append((k, e["index"]))
+        # Échantillon d'évaluation fixe (128 au plus) pour garder des mesures rapides et comparables
+        rng = random.Random(4321)
+        self.eval_fixe = sorted(rng.sample(self.eval, min(128, len(self.eval))))
+        self._loaded = {}
+        self._variantes = {}
+
+    def board(self, key, k=0):
+        if key not in self._loaded:
+            self._loaded[key] = pcb.load(self.boards[key])
+        if k == 0:
+            return self._loaded[key]
+        if (key, k) not in self._variantes:
+            self._variantes[(key, k)] = (transformer_carte(self._loaded[key], k),
+                                         [transformer_exercice(e, k) for e in self.exos[key]])
+        return self._variantes[(key, k)][0]
+
+    def exercices(self, key, k=0):
+        if k == 0:
+            return self.exos[key]
+        self.board(key, k)
+        return self._variantes[(key, k)][1]
+
+    def preparer(self, items, rng, chevelu=True, augmenter=None):
+        """Problèmes prêts pour le simulateur. Avec augmentation, chaque exercice reçoit
+        une variante (rotation / miroir) tirée au hasard."""
+        augmenter = self.augmentation if augmenter is None else augmenter
+        out = []
+        for key, i in items:
+            k = rng.randrange(NB_VARIANTES) if augmenter else 0
+            exs = self.exercices(key, k)
+            out.append(sim.preparer(self.board(key, k), exs[i], exs, "aleatoire" if chevelu else 0, rng))
+        return out
+
+    def problemes_evaluation(self):
+        """Exercices de la carte d'évaluation, tels quels (pas de chevelu, pas d'augmentation)."""
+        return self.preparer(self.eval_fixe, random.Random(1234), chevelu=False, augmenter=False)
+
+
+# ===================================================================== évaluation commune
+
+def evaluer(genes, problemes, device, bloc=16):
+    """Note moyenne (0 à 100) d'un réseau (genes : vecteur ou (1, N)) sur des problèmes.
+
+    Renvoie (note moyenne, taux d'arrivée en %, liste des tracés proposés)."""
+    genes = genes.reshape(1, -1).to(device)
+    notes, arrivees, traces = [], [], []
+    with torch.no_grad():
+        for k in range(0, len(problemes), bloc):
+            pbs = problemes[k:k + bloc]
+            lot = sim.Lot(pbs, device)
+            st, tr = sim.rollout(lot, reseau.politique(genes), 1)
+            n, _ = sim.noter_lot(lot, st, tr)
+            notes += n[:, 0].tolist()
+            arrivees += st["arrived"][:, 0].tolist()
+            for e in range(len(pbs)):
+                traces.append({"pos": tr["pos"][e, 0][tr["valid"][e, 0]].cpu().tolist(),
+                               "slot": tr["slot"][e, 0][tr["valid"][e, 0]].cpu().tolist(),
+                               "note": n[e, 0].item(), "arrive": bool(st["arrived"][e, 0])})
+    if not notes:
+        return None, None, []
+    return sum(notes) / len(notes), 100.0 * sum(arrivees) / len(arrivees), traces
+
+
+def genes_instinct(device="cpu"):
+    """Réseau « vide » qui va seulement droit vers la cible : le point de comparaison."""
+    g = torch.zeros(1, reseau.nb_poids(), device=device)
+    g[0, -1] = 3.0
+    return g
+
+
+def sauver_modele(chemin, genes, **infos):
+    tmp = chemin + ".tmp"
+    torch.save(dict(genes=genes.detach().reshape(-1).cpu(), nb_poids=reseau.nb_poids(), vision=sim.VISION, **infos), tmp)
+    os.replace(tmp, chemin)
+
+
+def charger_modele(chemin, device="cpu"):
+    data = torch.load(chemin, map_location=device)
+    vision = data.get("vision", "3vues")
+    sim.set_vision(vision)
+    if data.get("nb_poids") != reseau.nb_poids():
+        raise ValueError(f"{chemin} : le modèle ne correspond pas au réseau actuel")
+    return data["genes"].to(device), data

@@ -1,0 +1,63 @@
+"""Lance l'entraînement génétique (mode « génétique » ou affinage du mode « hybride »).
+
+Exemples (PowerShell, depuis le dossier du projet) :
+    python -m autorouteur.entrainer --donnees donnees --modeles essais\\genetique --duree 30
+    python -m autorouteur.entrainer --modeles essais\\hybride --depart essais\\imitation\\meilleur_modele.pt --jusqua 06:00
+
+L'entraînement reprend automatiquement depuis la dernière sauvegarde du dossier --modeles.
+"""
+import argparse
+import sys
+from dataclasses import asdict
+
+from . import commun, genetique
+
+
+def parser():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--donnees", default="donnees")
+    ap.add_argument("--modeles", default="modeles")
+    ap.add_argument("--duree", type=float, default=10, help="durée en minutes (si --jusqua n'est pas donné)")
+    ap.add_argument("--jusqua", help="heure de fin, ex. 06:00")
+    ap.add_argument("--population", type=int)
+    ap.add_argument("--exercices", type=int, help="exercices par génération")
+    ap.add_argument("--mutation", type=float, help="force de mutation de départ (défaut 0,02)")
+    ap.add_argument("--elite", type=float, help="part de l'élite gardée telle quelle (défaut 0,06)")
+    ap.add_argument("--parents", type=float, help="part des meilleurs qui deviennent parents (défaut 0,25)")
+    ap.add_argument("--longueur-max", type=float, help="longueur max des pistes (mm, défaut 30)")
+    ap.add_argument("--vision", help="3vues (défaut), unique_025, unique_01, 3vues_xl, precis")
+    ap.add_argument("--carte-evaluation", default="auto", help="carte gardée de côté (défaut : automatique)")
+    ap.add_argument("--sans-augmentation", action="store_true", help="pas de rotations ni de miroirs")
+    ap.add_argument("--depart", help="modèle de départ (mode hybride), ex. essais\\imitation\\meilleur_modele.pt")
+    ap.add_argument("--appareil", help="cuda ou cpu (par défaut : cuda si disponible)")
+    return ap
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    cfg = genetique.Config()
+    for attr, val in (("population", args.population), ("exercices_par_generation", args.exercices),
+                      ("mutation_initiale", args.mutation), ("part_elite", args.elite),
+                      ("part_parents", args.parents), ("longueur_max_mm", args.longueur_max),
+                      ("vision", args.vision), ("depart", args.depart)):
+        if val is not None:
+            setattr(cfg, attr, val)
+    cfg.carte_evaluation = args.carte_evaluation
+    cfg.augmentation = not args.sans_augmentation
+
+    journal = commun.Journal(args.modeles)
+    commun.ecrire_config(args.modeles, "hybride" if cfg.depart else "genetique", asdict(cfg))
+    d = genetique.Donnees(args.donnees, cfg.carte_evaluation, cfg.longueur_max_mm, cfg.augmentation)
+    ent = genetique.Entraineur(d, args.modeles, cfg, args.appareil)
+    journal(f"Reprise à la génération {ent.etat.generation}")
+    try:
+        ent.entrainer(commun.fin_epoch(args.duree, args.jusqua), journal)
+    except KeyboardInterrupt:
+        journal("Arrêt demandé : sauvegarde...")
+        ent.sauver()
+    journal("Fin de la session d'entraînement.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

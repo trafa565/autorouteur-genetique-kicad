@@ -1,0 +1,858 @@
+"""Simulateur de routage : prépare chaque exercice sous forme de grilles et fait avancer
+les têtes de piste pas à pas, pour toute une population de réseaux en même temps.
+
+Vocabulaire
+-----------
+* « fenêtre » : la zone de la carte autour de l'exercice, découpée en cases de 0,1 mm ;
+* « tête de piste » : le bout de la piste en train d'être tracée ;
+* « emplacement de couche » : 0 = F.Cu, 1 = In1.Cu, 2 = In2.Cu, 3 = B.Cu
+  (une carte 2 couches utilise seulement 0 et 3).
+
+Ce que voit le réseau à chaque pas (voir `observe`) :
+* une grille fine 32 x 32 (pas de 0,25 mm, soit 8 mm de côté) centrée sur la tête ;
+* une grille large 32 x 32 (pas de 0,5 mm, soit 16 mm de côté) ;
+* une grille globale 32 x 32 (pas de 2 mm, soit 64 mm de côté) ;
+  chacune avec, pour chaque couche : zones interdites (autres équipotentielles + isolement,
+  zones interdites, hors carte) et cuivre de la même équipotentielle ; plus le chevelu des
+  connexions non routées et la position de la cible ;
+* quelques nombres : direction et distance de la cible, couche actuelle et couche cible,
+  direction actuelle, nombre de vias posés, largeur de piste, type de signal
+  (déduit du nom de l'équipotentielle : masse, alimentation, horloge, paire différentielle, analogique, signal).
+
+Les actions possibles (voir `ACTIONS`) : avancer dans l'une des 8 directions (multiples de 45°)
+ou poser un via vers une autre couche. Les virages de 90° ou plus sont masqués : impossibles.
+"""
+import math
+import random
+import re
+
+import numpy as np
+from matplotlib.path import Path as MplPath
+from scipy import ndimage
+import torch
+
+from . import pcb as pcbmod
+
+CASE = 0.1          # mm, résolution des grilles internes
+PAS = 0.25          # mm, longueur d'un pas de la tête de piste
+# Ce que « voit » le réseau. Chaque vue = (nombre de cases de côté, taille d'une case en mm).
+# Toutes les vues sont centrées sur la tête de piste.
+VISIONS = {
+    # 3 vues nettes : 8 mm à 0,25 mm, 16 mm à 0,5 mm, 64 mm à 2 mm
+    "3vues": {"case": 0.25, "vues": [(32, 0.25), (32, 0.5), (32, 2.0)], "largeur": 1},
+    # une seule vue de 64 mm à 0,25 mm (256 x 256 cases)
+    "unique_025": {"case": 0.25, "vues": [(256, 0.25)], "largeur": 2},
+    # une seule vue de 64 mm à 0,1 mm (640 x 640 cases)
+    "unique_01": {"case": 0.1, "vues": [(640, 0.1)], "largeur": 2},
+    # 3 grandes vues : 64 mm à 0,1 mm, 120 mm à 0,1 mm, 220 mm à 0,5 mm (toute la carte)
+    "3vues_xl": {"case": 0.1, "vues": [(640, 0.1), (1200, 0.1), (440, 0.5)], "largeur": 2},
+    # vue précise de 50 mm à 0,05 mm (1000 x 1000) + vue d'ensemble de 220 mm à 0,5 mm (440 x 440)
+    "precis": {"case": 0.05, "vues": [(1000, 0.05), (440, 0.5)], "largeur": 2},
+}
+VISION = "3vues"
+
+
+def set_vision(nom):
+    """Choisit la vision du réseau (voir VISIONS)."""
+    global VISION
+    if nom not in VISIONS:
+        raise ValueError(f"Vision inconnue : {nom}. Choix possibles : {', '.join(VISIONS)}")
+    VISION = nom
+
+
+def vision():
+    return VISIONS[VISION]
+NB_COUCHES = 4
+NB_DIRECTIONS = 8
+NB_ACTIONS = NB_DIRECTIONS + 3          # 8 directions + via vers l'une des 3 autres couches
+CANAUX_STATIQUES = 2 * NB_COUCHES + 1   # interdit x4, même équipotentielle x4, chevelu
+CANAUX = CANAUX_STATIQUES + 1           # + cible
+TYPES_SIGNAL = ["signal", "masse", "alimentation", "horloge", "paire_differentielle", "analogique"]
+NB_SCALAIRES = 3 + NB_COUCHES * 2 + (NB_DIRECTIONS + 1) + 3 + len(TYPES_SIGNAL)
+TOLERANCE_GRILLE = 0.05                 # mm, marge pour l'imprécision des cases
+MARGE_EXACT = 0.2                       # mm : près d'un obstacle, la distance est calculée exactement
+ACCROCHAGE_MM = 0.8                     # distance à partir de laquelle on finit automatiquement sur la pastille
+VIA_TAILLE = 0.6                        # mm, diamètre de via par défaut
+
+_RE_TYPES = [
+    ("masse", re.compile(r"^(/)?([ADP]?GND[A-Z0-9_]*|GND|VSS[A-Z0-9_]*|0V|MASSE|EARTH|CHASSIS|PE)$", re.I)),
+    ("alimentation", re.compile(r"^(/)?(\+|-)|^(/)?(V(CC|DD|BUS|BAT|IN|OUT|SYS|REG|MOT)[A-Z0-9_.]*|[0-9]+V[0-9]*[A-Z0-9_]*|PWR[A-Z0-9_]*)$|VCC|VDD", re.I)),
+    ("horloge", re.compile(r"CLK|SCK|SCLK|XTAL|OSC|XIN|XOUT|MCLK|BCLK", re.I)),
+    ("paire_differentielle", re.compile(r"(_|-)(P|N|DP|DM)$|D[+-]$|[+-]$|CAN_?[HL]$|USB_?D[PMN+-]|(TX|RX)[DP]?[+-]$|_(TXP|TXN|RXP|RXN)$", re.I)),
+    ("analogique", re.compile(r"AIN|ADC|VREF|SENSE|ANA|^AN[0-9]|_AN[0-9]|NTC|THERM", re.I)),
+]
+
+
+def type_signal(nom):
+    """Classe une équipotentielle d'après son nom (index dans TYPES_SIGNAL)."""
+    nom = (nom or "").split("/")[-1] if "/" in (nom or "") and not (nom or "").startswith("Net-(") else (nom or "")
+    if nom.startswith("Net-(") or nom.startswith("unconnected"):
+        return 0
+    for t, rx in _RE_TYPES:
+        if rx.search(nom):
+            return TYPES_SIGNAL.index(t)
+    return 0
+
+
+# Directions : angle k*45°, Y vers le bas comme dans KiCad
+DIRS = torch.tensor([[math.cos(k * math.pi / 4), math.sin(k * math.pi / 4)] for k in range(8)])
+
+
+def emplacement(layer, copper):
+    """Numéro d'emplacement (0..3) d'une couche cuivre, ou None si la carte a plus de 4 couches."""
+    i = copper.index(layer)
+    if layer == "F.Cu":
+        return 0
+    if layer == "B.Cu":
+        return 3
+    return i if i <= 2 else None
+
+
+# ===================================================================== préparation d'un exercice
+
+def _fill_capsule(mask, x0, y0, x1, y1, x2, y2, r, cell=CASE):
+    H, W = mask.shape
+    ja = int(max(0, math.floor((min(x1, x2) - r - x0) / cell)))
+    jb = int(min(W, math.ceil((max(x1, x2) + r - x0) / cell) + 1))
+    ia = int(max(0, math.floor((min(y1, y2) - r - y0) / cell)))
+    ib = int(min(H, math.ceil((max(y1, y2) + r - y0) / cell) + 1))
+    if ja >= jb or ia >= ib:
+        return
+    xs = x0 + (np.arange(ja, jb) + 0.5) * cell
+    ys = y0 + (np.arange(ia, ib) + 0.5) * cell
+    X, Y = np.meshgrid(xs, ys)
+    vx, vy = x2 - x1, y2 - y1
+    l2 = vx * vx + vy * vy
+    if l2 > 0:
+        t = np.clip(((X - x1) * vx + (Y - y1) * vy) / l2, 0, 1)
+    else:
+        t = 0
+    d2 = (X - x1 - t * vx) ** 2 + (Y - y1 - t * vy) ** 2
+    mask[ia:ib, ja:jb] |= d2 <= r * r
+
+
+def _fill_pad(mask, x0, y0, p, cell=CASE, grow=0.0):
+    if p.shape in ("circle", "oval"):
+        x1, y1, x2, y2, r = p.capsule()
+        _fill_capsule(mask, x0, y0, x1, y1, x2, y2, r + grow, cell)
+        return
+    H, W = mask.shape
+    r = math.hypot(p.w, p.h) / 2 + grow
+    ja, jb = int(max(0, (p.x - r - x0) // cell)), int(min(W, (p.x + r - x0) // cell + 2))
+    ia, ib = int(max(0, (p.y - r - y0) // cell)), int(min(H, (p.y + r - y0) // cell + 2))
+    if ja >= jb or ia >= ib:
+        return
+    X, Y = np.meshgrid(x0 + (np.arange(ja, jb) + 0.5) * cell, y0 + (np.arange(ia, ib) + 0.5) * cell)
+    a = math.radians(p.angle)
+    px, py = X - p.x, Y - p.y
+    lx = px * math.cos(a) - py * math.sin(a)
+    ly = px * math.sin(a) + py * math.cos(a)
+    mask[ia:ib, ja:jb] |= (np.abs(lx) <= p.w / 2 + grow) & (np.abs(ly) <= p.h / 2 + grow)
+
+
+def _fill_polygon(mask, x0, y0, poly, cell=CASE):
+    H, W = mask.shape
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    ja, jb = int(max(0, (min(xs) - x0) // cell)), int(min(W, (max(xs) - x0) // cell + 2))
+    ia, ib = int(max(0, (min(ys) - y0) // cell)), int(min(H, (max(ys) - y0) // cell + 2))
+    if ja >= jb or ia >= ib:
+        return
+    X, Y = np.meshgrid(x0 + (np.arange(ja, jb) + 0.5) * cell, y0 + (np.arange(ia, ib) + 0.5) * cell)
+    inside = MplPath(poly).contains_points(np.stack([X.ravel(), Y.ravel()], 1)).reshape(X.shape)
+    mask[ia:ib, ja:jb] |= inside
+
+
+class Probleme:
+    """Un exercice prêt pour le simulateur (grilles numpy + infos)."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def preparer(board, ex, autres_exercices=(), nb_retires=0, rng=None, marge=None):
+    """Transforme un exercice en grilles pour le simulateur.
+
+    `autres_exercices` : les autres exercices de la même carte. `nb_retires` d'entre eux,
+    tirés au hasard, sont retirés en plus de la piste à router et remplacés par leur
+    chevelu, pour imiter une carte plus ou moins avancée dans le routage.
+    `nb_retires="aleatoire"` : 20 % des fois aucune, sinon un nombre tiré entre 1 et toutes.
+    """
+    rng = rng or random.Random()
+    copper = board.copper_layers
+    slots = {l: emplacement(l, copper) for l in copper}
+    path = ex["path"]
+    width = ex["width"]
+    net = ex["net"]
+    clr = board.clearance
+
+    xs = [p[0] for p in path]
+    ys = [p[1] for p in path]
+    diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+    m = marge if marge is not None else 4.0 + 0.3 * diag
+    x0, y0 = min(xs) - m, min(ys) - m
+    x1, y1 = max(xs) + m, max(ys) + m
+    W = int(math.ceil((x1 - x0) / CASE))
+    H = int(math.ceil((y1 - y0) / CASE))
+
+    hidden = set(ex["segment_ids"])
+    chevelu = []
+    autres = [o for o in autres_exercices if o["index"] != ex["index"]]
+    if nb_retires == "aleatoire":
+        nb_retires = 0 if (not autres or rng.random() < 0.2) else rng.randint(1, len(autres))
+    for o in rng.sample(autres, min(int(nb_retires), len(autres))):
+        hidden.update(o["segment_ids"])
+        chevelu.append((o["start"]["x"], o["start"]["y"], o["end"]["x"], o["end"]["y"]))
+
+    # Cuivre des autres équipotentielles : gardé en géométrie exacte (pas de cases) pour que
+    # le contrôle d'isolement soit précis au micromètre, même entre des pastilles fines.
+    #   gélules : (x1, y1, x2, y2, rayon) -> pistes, vias, pastilles rondes ou oblongues
+    #   rectangles : (cx, cy, ux, uy, demi-largeur, demi-hauteur, rayon des coins) -> autres pastilles
+    zones = np.zeros((NB_COUCHES, H, W), bool)    # zones interdites et hors carte
+    meme = np.zeros((NB_COUCHES, H, W), bool)     # cuivre de la même équipotentielle
+    autre = np.zeros((NB_COUCHES, H, W), bool)    # cuivre des autres (grille rapide, pour un tri préalable)
+    caps, rects = [], []
+    portee = width / 2 + clr + 1.0
+    bbox = (x0 - portee - 3, y0 - portee - 3, x1 + portee + 3, y1 + portee + 3)
+
+    def near(ax, ay, bx=None, by=None):
+        bx = ax if bx is None else bx
+        by = ay if by is None else by
+        return not (max(ax, bx) < bbox[0] or min(ax, bx) > bbox[2] or max(ay, by) < bbox[1] or min(ay, by) > bbox[3])
+
+    def couches(names):
+        m = [0.0] * NB_COUCHES
+        for l in names:
+            k = slots.get(l)
+            if k is not None:
+                m[k] = 1.0
+        return m
+
+    for sg in board.segments:
+        if sg.id in hidden or not near(sg.x1, sg.y1, sg.x2, sg.y2):
+            continue
+        k = slots.get(sg.layer)
+        if k is None:
+            continue
+        if sg.net == net:
+            _fill_capsule(meme[k], x0, y0, sg.x1, sg.y1, sg.x2, sg.y2, sg.width / 2)
+        else:
+            caps.append([sg.x1, sg.y1, sg.x2, sg.y2, sg.width / 2] + couches([sg.layer]))
+            _fill_capsule(autre[k], x0, y0, sg.x1, sg.y1, sg.x2, sg.y2, sg.width / 2)
+    for v in board.vias:
+        if not near(v.x, v.y):
+            continue
+        if v.net == net:
+            for l in v.layers:
+                k = slots.get(l)
+                if k is not None:
+                    _fill_capsule(meme[k], x0, y0, v.x, v.y, v.x, v.y, v.size / 2)
+        else:
+            caps.append([v.x, v.y, v.x, v.y, v.size / 2] + couches(v.layers))
+            for l in v.layers:
+                k = slots.get(l)
+                if k is not None:
+                    _fill_capsule(autre[k], x0, y0, v.x, v.y, v.x, v.y, v.size / 2)
+    for pd in board.pads:
+        if not near(pd.x, pd.y):
+            continue
+        if pd.net == net and pd.net != 0:
+            for l in pd.layers:
+                k = slots.get(l)
+                if k is not None:
+                    _fill_pad(meme[k], x0, y0, pd)
+        else:
+            if pd.shape in ("circle", "oval"):
+                caps.append(list(pd.capsule()) + couches(pd.layers))
+            else:
+                rects.append(list(pd.rect_arrondi()) + couches(pd.layers))
+            for l in pd.layers:
+                k = slots.get(l)
+                if k is not None:
+                    _fill_pad(autre[k], x0, y0, pd)
+    for ko in board.keepouts:
+        if not ko.tracks:
+            continue
+        for l in ko.layers:
+            k = slots.get(l)
+            if k is not None:
+                _fill_polygon(zones[k], x0, y0, ko.polygon)
+    if board.outline:
+        bx0, by0, bx1, by1 = board.outline
+        cx = x0 + (np.arange(W) + 0.5) * CASE
+        cy = y0 + (np.arange(H) + 0.5) * CASE
+        dehors = (cy[:, None] < by0) | (cy[:, None] > by1) | (cx[None, :] < bx0) | (cx[None, :] > bx1)
+        zones |= dehors[None]
+
+    valid = np.zeros(NB_COUCHES, bool)
+    for l, k in slots.items():
+        if k is not None:
+            valid[k] = True
+    # Couches absentes : tout est interdit
+    zones[~valid] = True
+
+    # Distance (mm) aux zones interdites et au bord de carte, couche par couche
+    big = 1e3
+    dist = np.stack([ndimage.distance_transform_edt(~zones[k]) * CASE if zones[k].any() else np.full((H, W), big)
+                     for k in range(NB_COUCHES)])
+    dist = np.where(np.stack([zones[k].all() for k in range(NB_COUCHES)])[:, None, None], 0.0, dist).astype(np.float32)
+    # Grille rapide de distance au cuivre des autres : sert seulement à savoir où le calcul exact est utile
+    dist_cuivre = np.stack([ndimage.distance_transform_edt(~autre[k]) * CASE if autre[k].any() else np.full((H, W), big)
+                            for k in range(NB_COUCHES)]).astype(np.float32)
+    caps = np.array(caps, np.float32).reshape(-1, 5 + NB_COUCHES)
+    rects = np.array(rects, np.float32).reshape(-1, 7 + NB_COUCHES)
+
+    # --- Grille de vision : cases de la taille choisie (voir VISIONS), qui couvre la fenêtre
+    # + la moitié de la plus grande vue de chaque côté. C'est elle que « regarde » le réseau.
+    def raster_vision(CASE_GROSSE, cm):
+        gx0, gy0 = x0 - cm, y0 - cm
+        GW = int(math.ceil((x1 - x0 + 2 * cm) / CASE_GROSSE))
+        GH = int(math.ceil((y1 - y0 + 2 * cm) / CASE_GROSSE))
+        grosse = np.zeros((CANAUX_STATIQUES, GH, GW), bool)
+        marge_case = CASE_GROSSE * 0.71  # une case est marquée dès qu'un objet la touche (même fin)
+        besoin = width / 2 + clr
+        gb = (gx0 - 3, gy0 - 3, gx0 + GW * CASE_GROSSE + 3, gy0 + GH * CASE_GROSSE + 3)
+
+        def gnear(ax, ay, bx, by):
+            return not (max(ax, bx) < gb[0] or min(ax, bx) > gb[2] or max(ay, by) < gb[1] or min(ay, by) > gb[3])
+
+        for sgt in board.segments:
+            k = slots.get(sgt.layer)
+            if sgt.id in hidden or k is None or not gnear(sgt.x1, sgt.y1, sgt.x2, sgt.y2):
+                continue
+            same = sgt.net == net
+            _fill_capsule(grosse[NB_COUCHES + k] if same else grosse[k], gx0, gy0, sgt.x1, sgt.y1, sgt.x2, sgt.y2,
+                          sgt.width / 2 + marge_case + (0 if same else besoin), CASE_GROSSE)
+        for v in board.vias:
+            if not gnear(v.x, v.y, v.x, v.y):
+                continue
+            same = v.net == net
+            for l in v.layers:
+                k = slots.get(l)
+                if k is not None:
+                    _fill_capsule(grosse[NB_COUCHES + k] if same else grosse[k], gx0, gy0, v.x, v.y, v.x, v.y,
+                                  v.size / 2 + marge_case + (0 if same else besoin), CASE_GROSSE)
+        for pd in board.pads:
+            if not gnear(pd.x, pd.y, pd.x, pd.y):
+                continue
+            same = pd.net == net and pd.net != 0
+            for l in pd.layers:
+                k = slots.get(l)
+                if k is not None:
+                    _fill_pad(grosse[NB_COUCHES + k] if same else grosse[k], gx0, gy0, pd, CASE_GROSSE,
+                              marge_case + (0 if same else besoin))
+        for ko in board.keepouts:
+            if ko.tracks:
+                for l in ko.layers:
+                    k = slots.get(l)
+                    if k is not None:
+                        _fill_polygon(grosse[k], gx0, gy0, ko.polygon, CASE_GROSSE)
+        if board.outline:
+            bx0, by0, bx1, by1 = board.outline
+            cx = gx0 + (np.arange(GW) + 0.5) * CASE_GROSSE
+            cy = gy0 + (np.arange(GH) + 0.5) * CASE_GROSSE
+            dehors = (cy[:, None] < by0) | (cy[:, None] > by1) | (cx[None, :] < bx0) | (cx[None, :] > bx1)
+            grosse[:NB_COUCHES] |= dehors[None]
+        grosse[:NB_COUCHES][~valid] = True
+        for (ax, ay, bx, by) in chevelu:
+            _fill_capsule(grosse[2 * NB_COUCHES], gx0, gy0, ax, ay, bx, by, marge_case, CASE_GROSSE)
+        return grosse, (gx0, gy0)
+
+    # Une grille par taille de case utilisée dans les vues
+    rasters = {}
+    for cell in sorted({c for _, c in vision()["vues"]}):
+        cm = max(n * c for n, c in vision()["vues"] if c == cell) / 2 + 2.0
+        rasters[cell] = raster_vision(cell, cm)
+
+    start_slot = slots[path[0][2]]
+    end_slot = slots[path[-1][2]]
+    tx, ty = path[-1][0], path[-1][1]
+    # Couches acceptées à l'arrivée : celle de votre piste, ou toute couche où la pastille cible existe
+    ok_end = np.zeros(NB_COUCHES, bool)
+    ok_end[end_slot] = True
+    ti, tj = int((ty - y0) / CASE), int((tx - x0) / CASE)
+    if 0 <= ti < H and 0 <= tj < W and ex["end"]["kind"] == "pastille":
+        ok_end |= meme[:, ti, tj] & valid
+
+    ref = []
+    for a, b in zip(path, path[1:]):
+        if a[2] != b[2]:
+            continue
+        n = max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / PAS)))
+        for i in range(n + 1):
+            t = i / n
+            ref.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, slots[a[2]]))
+    ref = np.array(ref, np.float32)
+
+    via_sizes = [board.vias[i].size for i in ex["via_ids"]] or [VIA_TAILLE]
+    return Probleme(
+        board=board.name, index=ex["index"], origin=(x0, y0), shape=(H, W),
+        dist=dist, dist_cuivre=dist_cuivre, meme=meme, caps=caps, rects=rects, valid=valid,
+        start=(path[0][0], path[0][1]), start_slot=start_slot,
+        target=(tx, ty), end_slot=end_slot, ok_end=ok_end,
+        width=width, clearance=clr, via_radius=max(via_sizes) / 2,
+        ref=ref, ref_vias=sum(1 for a, b in zip(path, path[1:]) if a[2] != b[2]),
+        ref_length=ex["length"], net_name=ex["net_name"],
+        rasters=rasters, type_signal=type_signal(ex["net_name"]),
+    )
+
+
+# ===================================================================== simulation en lot
+
+class Lot:
+    """Plusieurs exercices empilés sur le même appareil (GPU ou CPU)."""
+
+    def __init__(self, problemes, device):
+        self.p = problemes
+        self.device = device
+        E = len(problemes)
+        H = max(pb.shape[0] for pb in problemes) + 2
+        W = max(pb.shape[1] for pb in problemes) + 2
+        H += (-H) % 10
+        W += (-W) % 10
+        self.H, self.W = H, W
+        # Distances au cuivre des autres équipotentielles (décalées d'une case : bordure interdite)
+        dist = np.zeros((E, NB_COUCHES, H, W), np.float32)
+        distc = np.zeros((E, NB_COUCHES, H, W), np.float32)
+        for e, pb in enumerate(problemes):
+            h, w = pb.shape
+            dist[e, :, 1:h + 1, 1:w + 1] = pb.dist
+            distc[e, :, 1:h + 1, 1:w + 1] = pb.dist_cuivre
+        self.dist = torch.from_numpy(dist).to(device)
+        self.dist_c = torch.from_numpy(distc).to(device)
+        # Obstacles exacts, rangés par couche : (E, M, 5) gélules et (E, M, 6) rectangles
+        LOIN = 1e6
+        self.caps_k, self.rects_k = [], []
+        for k in range(NB_COUCHES):
+            cl = [pb.caps[pb.caps[:, 5 + k] > 0, :5] for pb in problemes]
+            rl = [pb.rects[pb.rects[:, 7 + k] > 0, :7] for pb in problemes]
+            mc = max(1, max(len(c) for c in cl))
+            mr = max(1, max(len(r) for r in rl))
+            C = np.zeros((E, mc, 5), np.float32)
+            C[:, :, :4] = LOIN
+            R = np.zeros((E, mr, 7), np.float32)
+            R[:, :, :2] = LOIN
+            R[:, :, 2] = 1
+            for e in range(E):
+                C[e, :len(cl[e])] = cl[e]
+                R[e, :len(rl[e])] = rl[e]
+            self.caps_k.append(torch.from_numpy(C).to(device))
+            self.rects_k.append(torch.from_numpy(R).to(device))
+        # Grilles de vision : une par taille de case utilisée dans les vues
+        self.vues = []
+        grilles = {}
+        for cell in sorted({c for _, c in vision()["vues"]}):
+            GH = max(pb.rasters[cell][0].shape[1] for pb in problemes)
+            GW = max(pb.rasters[cell][0].shape[2] for pb in problemes)
+            gros = np.zeros((E, GH, GW, CANAUX_STATIQUES), np.uint8)
+            gros[..., :NB_COUCHES] = 1  # hors de la zone connue : interdit
+            for e, pb in enumerate(problemes):
+                r = pb.rasters[cell][0]
+                gros[e, :r.shape[1], :r.shape[2]] = np.moveaxis(r, 0, -1)
+            orig = torch.tensor([pb.rasters[cell][1] for pb in problemes], dtype=torch.float32, device=device)
+            grilles[cell] = (torch.from_numpy(gros).to(device), orig)
+        for n, c in vision()["vues"]:
+            o = (torch.arange(n, device=device) - (n - 1) / 2) * c
+            grid, orig = grilles[c]
+            self.vues.append((grid, c, torch.stack(torch.meshgrid(o, o, indexing="ij"), -1), orig))
+        self.type_signal = torch.tensor([pb.type_signal for pb in problemes], device=device)
+        f = lambda v: torch.tensor(v, dtype=torch.float32, device=device)
+        self.origin = f([[pb.origin[0] - CASE, pb.origin[1] - CASE] for pb in problemes])
+        self.start = f([pb.start for pb in problemes])
+        self.target = f([pb.target for pb in problemes])
+        self.width = f([pb.width for pb in problemes])
+        self.clr = f([pb.clearance for pb in problemes])
+        self.via_r = f([pb.via_radius for pb in problemes])
+        self.start_slot = torch.tensor([pb.start_slot for pb in problemes], device=device)
+        self.end_slot = torch.tensor([pb.end_slot for pb in problemes], device=device)
+        self.ok_end = torch.from_numpy(np.stack([pb.ok_end for pb in problemes])).to(device)
+        self.valid = torch.from_numpy(np.stack([pb.valid for pb in problemes])).to(device)
+        self.ref_vias = f([pb.ref_vias for pb in problemes])
+        # Au-delà de cette distance (lue sur la grille rapide), aucun contrôle ne peut échouer
+        self.seuil_exact = float(max(max(pb.width / 2, pb.via_radius) + pb.clearance for pb in problemes)) + MARGE_EXACT
+        M = max(len(pb.ref) for pb in problemes)
+        ref = np.zeros((E, M, 3), np.float32)
+        ref_mask = np.zeros((E, M), bool)
+        for e, pb in enumerate(problemes):
+            ref[e, :len(pb.ref)] = pb.ref
+            ref_mask[e, :len(pb.ref)] = True
+        self.ref = torch.from_numpy(ref).to(device)
+        self.ref_mask = torch.from_numpy(ref_mask).to(device)
+        self.max_steps = int(min(800, max(2 * pb.ref_length / PAS + 40 for pb in problemes)))
+
+        self.dirs = DIRS.to(device)
+
+    # --------------------------------------------------------------- observation
+
+    def _gather(self, grid, cell, pos, offsets, origin=None):
+        """Lit la grille autour de chaque tête. pos (E, P, 2) -> (E, P, n, n, C)."""
+        E, P = pos.shape[:2]
+        n = offsets.shape[0]
+        origin = self.origin if origin is None else origin
+        rel = pos - origin[:, None, :]                           # (E, P, 2) en mm, x puis y
+        Hc, Wc = grid.shape[1], grid.shape[2]
+        iy = torch.floor((rel[..., 1, None, None] + offsets[..., 0]) / cell).long().clamp(0, Hc - 1)
+        ix = torch.floor((rel[..., 0, None, None] + offsets[..., 1]) / cell).long().clamp(0, Wc - 1)
+        e = torch.arange(E, device=self.device)[:, None, None, None].expand(E, P, n, n)
+        return grid[e, iy, ix]
+
+    def observe(self, st, p0=0, p1=None):
+        """Ce que voient les individus p0 à p1 : liste de vues (E, p, C, n, n) et nombres (E, p, 29)."""
+        pos = st["pos"][:, p0:p1]
+        E, P = pos.shape[:2]
+
+        def cible(off, sigma):
+            pts = pos[..., None, None, :] + off.flip(-1)            # (E, P, n, n, [x, y])
+            d2 = ((pts - self.target[:, None, None, None, :]) ** 2).sum(-1)
+            return torch.exp(-d2 / (2 * sigma ** 2))[..., None]
+
+        vues = []
+        for grid, cell, off, orig in self.vues:
+            v = self._gather(grid, cell, pos, off, orig).float()
+            sigma = max(0.5, off.shape[0] * cell / 16)
+            vues.append(torch.cat([v, cible(off, sigma)], -1).permute(0, 1, 4, 2, 3))
+
+        to_t = self.target[:, None, :] - pos
+        d = to_t.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        oh = lambda idx, n: torch.nn.functional.one_hot(idx, n).float()
+        scal = torch.cat([
+            to_t / d, torch.log1p(d),
+            oh(st["slot"][:, p0:p1], NB_COUCHES), oh(self.end_slot[:, None].expand(E, P), NB_COUCHES),
+            oh(st["heading"][:, p0:p1], NB_DIRECTIONS + 1),
+            st["nvia"][:, p0:p1, None] / 4.0,
+            self.width[:, None, None].expand(E, P, 1),
+            (self.valid.sum(-1, keepdim=True)[:, None, :].expand(E, P, 1) > 2).float(),
+            oh(self.type_signal[:, None].expand(E, P), len(TYPES_SIGNAL)),
+        ], -1)
+        return vues, scal
+
+    def taille_bloc(self, P, budget_octets=1.5e9):
+        """Nombre d'individus à traiter d'un coup pour ne pas saturer la mémoire."""
+        par_individu = len(self.p) * sum(off.shape[0] ** 2 * CANAUX * 4 for _, _, off, _ in self.vues)
+        return max(1, min(P, int(budget_octets // max(1, par_individu * 3))))
+
+    # --------------------------------------------------------------- règles
+
+    def masque_actions(self, st):
+        """Actions autorisées (E, P, 11)."""
+        E, P = st["pos"].shape[:2]
+        h = st["heading"]
+        k = torch.arange(NB_DIRECTIONS, device=self.device)
+        diff = (k[None, None, :] - h[..., None]) % NB_DIRECTIONS
+        # Tout droit ou virage de 45° seulement (pas de 90°) ; toutes directions au départ ou après un via
+        dir_ok = (diff == 0) | (diff == 1) | (diff == NB_DIRECTIONS - 1) | (h[..., None] == NB_DIRECTIONS)
+        # Vias : vers une autre couche existante, au moins 2 pas après le départ / le via précédent
+        autres = self._autres_couches(st["slot"])                # (E, P, 3), -1 si absente
+        via_ok = (autres >= 0) & (st["since_via"][..., None] >= 2)
+        # Comme le routeur interactif de KiCad : les mouvements qui violeraient l'isolement
+        # sont refusés. Le réseau choisit seulement parmi les mouvements légaux.
+        need = self.width[:, None] / 2 + self.clr[:, None]
+        # Les 8 directions x 5 points de contrôle, calculés d'un seul coup
+        E, P = st["pos"].shape[:2]
+        n = 5
+        frac = torch.arange(1, n + 1, device=self.device).float() / n
+        pts = st["pos"][:, :, None, None, :] + PAS * self.dirs[None, None, :, None, :] * frac[None, None, None, :, None]
+        sl = st["slot"][:, :, None, None].expand(E, P, NB_DIRECTIONS, n)
+        d = self._dist_at(pts.reshape(E, -1, 2), sl.reshape(E, -1)).reshape(E, P, NB_DIRECTIONS, n)
+        dir_ok &= (d >= need[..., None, None]).all(-1)
+        via_ok &= ~self._via_bloque(st["pos"])[..., None]
+        return torch.cat([dir_ok, via_ok], -1)
+
+    def _via_bloque(self, pos):
+        vneed = self.via_r[:, None] + self.clr[:, None]
+        bloque = torch.zeros(pos.shape[:2], dtype=torch.bool, device=self.device)
+        for k in range(NB_COUCHES):
+            kk = torch.full(pos.shape[:2], k, dtype=torch.long, device=self.device)
+            bloque |= self.valid[:, k, None] & (self._dist_at(pos, kk) < vneed)
+        return bloque
+
+    def _autres_couches(self, slot):
+        E, P = slot.shape
+        out = torch.full((E, P, 3), -1, dtype=torch.long, device=self.device)
+        for i in range(3):
+            # i-ème couche valide différente de la couche actuelle
+            cand = torch.arange(NB_COUCHES, device=self.device)[None, None, :].expand(E, P, NB_COUCHES)
+            ok = self.valid[:, None, :] & (cand != slot[..., None])
+            rank = ok.long().cumsum(-1) - 1
+            sel = ok & (rank == i)
+            has = sel.any(-1)
+            out[..., i] = torch.where(has, sel.float().argmax(-1), torch.full_like(slot, -1))
+        return out
+
+    def _dist_cuivre(self, pos, slots):
+        """Distance exacte (mm) au cuivre des autres équipotentielles. pos (E, N, 2), slots (E, N).
+
+        Pour aller vite : une grille de 0,1 mm donne d'abord une distance approchée ; le calcul
+        exact (géométrie réelle des pistes et pastilles) n'est fait que pour les points proches
+        d'un obstacle, là où la précision compte."""
+        approx = self._grille(self.dist_c, pos, slots)
+        out = approx.clone()
+        proche = approx < self.seuil_exact
+        if not proche.any():
+            return out
+        e_idx, n_idx = proche.nonzero(as_tuple=True)
+        p = pos[e_idx, n_idx][:, None, :]                       # (U, 1, 2)
+        sl = slots[e_idx, n_idx]
+        exact = torch.full(sl.shape, 1e3, device=self.device)
+        for k in range(NB_COUCHES):
+            sel = sl == k
+            if not sel.any():
+                continue
+            ek, pk = e_idx[sel], p[sel]
+            C = self.caps_k[k][ek]                               # (u, M, 5)
+            a, b, r = C[..., 0:2], C[..., 2:4], C[..., 4]
+            ab = b - a
+            l2 = (ab ** 2).sum(-1).clamp_min(1e-12)
+            t = (((pk - a) * ab).sum(-1) / l2).clamp(0, 1)
+            dc = ((pk - a - ab * t[..., None]) ** 2).sum(-1).sqrt() - r
+            R = self.rects_k[k][ek]                              # (u, M, 7)
+            q = pk - R[..., 0:2]
+            ux, uy = R[..., 2], R[..., 3]
+            lx = q[..., 0] * ux + q[..., 1] * uy
+            ly = -q[..., 0] * uy + q[..., 1] * ux
+            dx = (lx.abs() - R[..., 4]).clamp_min(0)
+            dy = (ly.abs() - R[..., 5]).clamp_min(0)
+            dr = (dx ** 2 + dy ** 2).sqrt() - R[..., 6]
+            exact[sel] = torch.minimum(dc.min(-1).values, dr.min(-1).values)
+        out[e_idx, n_idx] = exact
+        return out
+
+    def _grille(self, grid, pos, slots):
+        E, P = pos.shape[:2]
+        rel = pos - self.origin[:, None, :]
+        iy = torch.floor(rel[..., 1] / CASE).long().clamp(0, self.H - 1)
+        ix = torch.floor(rel[..., 0] / CASE).long().clamp(0, self.W - 1)
+        e = torch.arange(E, device=self.device)[:, None].expand(E, P)
+        return grid[e, slots, iy, ix]
+
+    def _dist_at(self, pos, slots):
+        """Distance au plus proche obstacle sur la couche `slots` : cuivre des autres
+        équipotentielles (calcul exact) ou zone interdite / bord de carte (grille de 0,1 mm)."""
+        return torch.minimum(self._dist_cuivre(pos, slots) + 1e-3, self._dist_zone(pos, slots) + TOLERANCE_GRILLE)
+
+    def _pas_libre(self, pos, vec, slots, need, n=5):
+        """Le déplacement pos -> pos + vec respecte-t-il l'isolement ? (n+1 points contrôlés)"""
+        E, P = pos.shape[:2]
+        frac = torch.arange(1, n + 1, device=self.device).float() / n
+        pts = pos[:, :, None, :] + vec[:, :, None, :] * frac[None, None, :, None]
+        d = self._dist_at(pts.reshape(E, -1, 2), slots[:, :, None].expand(E, P, n).reshape(E, -1)).reshape(E, P, n)
+        return (d >= need[..., None]).all(-1)
+
+    def _dist_zone(self, pos, slots):
+        E, P = pos.shape[:2]
+        rel = pos - self.origin[:, None, :]
+        iy = torch.floor(rel[..., 1] / CASE).long().clamp(0, self.H - 1)
+        ix = torch.floor(rel[..., 0] / CASE).long().clamp(0, self.W - 1)
+        e = torch.arange(E, device=self.device)[:, None].expand(E, P)
+        return self.dist[e, slots, iy, ix]
+
+    # --------------------------------------------------------------- déroulé complet
+
+    def initial(self, P):
+        E = len(self.p)
+        d = self.device
+        return {
+            "pos": self.start[:, None, :].expand(E, P, 2).clone(),
+            "slot": self.start_slot[:, None].expand(E, P).clone(),
+            "heading": torch.full((E, P), NB_DIRECTIONS, dtype=torch.long, device=d),
+            "nvia": torch.zeros((E, P), device=d),
+            "since_via": torch.zeros((E, P), dtype=torch.long, device=d),
+            "alive": torch.ones((E, P), dtype=torch.bool, device=d),
+            "finish": torch.zeros((E, P), dtype=torch.bool, device=d),
+            "arrived": torch.zeros((E, P), dtype=torch.bool, device=d),
+            "crashed": torch.zeros((E, P), dtype=torch.bool, device=d),
+        }
+
+    def step(self, st, action):
+        """Applique les actions (E, P) choisies. Modifie st sur place."""
+        # D'abord l'accrochage automatique sur la pastille (comme le routeur de KiCad).
+        # Les pistes qui s'accrochent ne bougent plus selon le réseau pendant ce pas.
+        self._accrochage(st)
+        alive = st["alive"] & ~st["finish"]
+        is_move = action < NB_DIRECTIONS
+        # --- déplacements
+        dvec = self.dirs[action.clamp(max=NB_DIRECTIONS - 1)]
+        newpos = torch.where((alive & is_move)[..., None], st["pos"] + PAS * dvec, st["pos"])
+        need = self.width[:, None] / 2 + self.clr[:, None]
+        hit = ~self._pas_libre(st["pos"], newpos - st["pos"], st["slot"], need)
+        # --- vias
+        autres = self._autres_couches(st["slot"])
+        vi = (action - NB_DIRECTIONS).clamp(min=0, max=2)
+        newslot = torch.where(is_move, st["slot"], autres.gather(-1, vi[..., None])[..., 0].clamp(min=0))
+        via_hit = self._via_bloque(st["pos"])
+        # Si aucune action n'est possible (impasse), le masque est vide : la piste est bloquée
+        crash = alive & (torch.where(is_move, hit, via_hit) | st.pop("_impasse", torch.zeros_like(hit)))
+
+        upd = alive & ~crash
+        st["pos"] = torch.where(upd[..., None], newpos, st["pos"])
+        st["heading"] = torch.where(upd, torch.where(is_move, action, torch.full_like(action, NB_DIRECTIONS)), st["heading"])
+        st["slot"] = torch.where(upd, newslot, st["slot"])
+        st["nvia"] = st["nvia"] + (upd & ~is_move).float()
+        st["since_via"] = torch.where(upd & ~is_move, torch.zeros_like(st["since_via"]), st["since_via"] + 1)
+        st["crashed"] |= crash
+        st["alive"] = st["alive"] & ~crash
+
+    def _dir_index(self, v):
+        """Indice (0..7) de la direction d'un vecteur multiple de 45°."""
+        a = torch.atan2(v[..., 1], v[..., 0])
+        return (torch.round(a / (math.pi / 4)).long()) % NB_DIRECTIONS
+
+    def _segment_libre(self, a, b, slot, need, n=24):
+        return self._pas_libre(a, b - a, slot, need, n)
+
+    def _accrochage(self, st):
+        """Quand la tête est à moins de ACCROCHAGE_MM de la cible, on essaie de finir la piste
+        avec au plus 2 segments à 45° (diagonale puis droite, ou droite puis diagonale), sans
+        violer l'isolement et sans virage de 90°. Le point d'arrivée est alors exactement
+        le centre de la pastille cible : aucune imprécision liée aux cases ou aux pas."""
+        # 1) Pistes qui avaient trouvé un accrochage au pas précédent : on termine sur la cible
+        fin = st["finish"] & st["alive"]
+        st["pos"] = torch.where(fin[..., None], self.target[:, None, :].expand_as(st["pos"]), st["pos"])
+        st["arrived"] |= fin
+        st["alive"] &= ~fin
+        st["finish"] &= ~fin
+
+        tgt = self.target[:, None, :].expand_as(st["pos"])
+        d = (st["pos"] - tgt).norm(dim=-1)
+        e = torch.arange(len(self.p), device=self.device)[:, None].expand_as(st["slot"])
+        ok_layer = self.ok_end[e, st["slot"]]
+        cand = st["alive"] & ok_layer & (d <= ACCROCHAGE_MM)
+        if not cand.any():
+            return
+        # Déjà sur la cible (à 1 µm près)
+        direct = cand & (d < 1e-3)
+        need = self.width[:, None] / 2 + self.clr[:, None]
+        delta = tgt - st["pos"]
+        sx, sy = torch.sign(delta[..., 0]), torch.sign(delta[..., 1])
+        a = torch.minimum(delta[..., 0].abs(), delta[..., 1].abs())
+        diag = torch.stack([sx * a, sy * a], -1)
+        droit = delta - diag
+        h = st["heading"]
+
+        def dir_ok(v):
+            longueur = v.norm(dim=-1)
+            k = self._dir_index(v)
+            diff = (k - h) % NB_DIRECTIONS
+            return (longueur < 1e-6) | (h == NB_DIRECTIONS) | (diff == 0) | (diff == 1) | (diff == NB_DIRECTIONS - 1)
+
+        def premier_non_nul(v1, v2):
+            return torch.where((v1.norm(dim=-1) > 1e-6)[..., None], v1, v2)
+
+        meilleur_coin = None
+        trouve = direct.clone()
+        coin = st["pos"].clone()
+        for v1, v2 in ((diag, droit), (droit, diag)):
+            c = st["pos"] + v1
+            ok = cand & ~trouve & dir_ok(premier_non_nul(v1, v2))
+            # Virage entre les deux segments : 45° par construction (diagonale <-> axe)
+            ok &= self._segment_libre(st["pos"], c, st["slot"], need) & self._segment_libre(c, tgt, st["slot"], need)
+            coin = torch.where(ok[..., None], c, coin)
+            trouve |= ok
+        # Le coin devient la position ; au pas suivant on rejoint exactement la cible
+        a_coin = trouve & ~direct & ((coin - st["pos"]).norm(dim=-1) > 1e-6) & ((coin - tgt).norm(dim=-1) > 1e-6)
+        st["pos"] = torch.where(a_coin[..., None], coin, st["pos"])
+        st["finish"] |= a_coin
+        arrive_now = trouve & ~a_coin
+        st["pos"] = torch.where(arrive_now[..., None], tgt, st["pos"])
+        st["arrived"] |= arrive_now
+        st["alive"] &= ~arrive_now
+
+
+def rollout(lot, policy, P):
+    """Fait router tous les exercices du lot par les P réseaux.
+
+    `policy(vues, scal, masque, p0, p1)` renvoie les actions (E, p1 - p0) des individus p0 à p1.
+    Renvoie l'état final et la trace (positions et couches à chaque pas).
+    """
+    st = lot.initial(P)
+    bloc = lot.taille_bloc(P)
+    traces_pos = [st["pos"].clone()]
+    traces_slot = [st["slot"].clone()]
+    traces_alive = [torch.ones_like(st["alive"])]
+    for _ in range(lot.max_steps):
+        if not st["alive"].any():
+            break
+        mask = lot.masque_actions(st)
+        st["_impasse"] = ~mask.any(-1)
+        actions = []
+        for p0 in range(0, P, bloc):  # par blocs d'individus si les vues sont grandes
+            p1 = min(P, p0 + bloc)
+            vues, scal = lot.observe(st, p0, p1)
+            actions.append(policy(vues, scal, mask[:, p0:p1], p0, p1))
+        action = torch.cat(actions, 1)
+        was_alive = st["alive"].clone()
+        lot.step(st, action)
+        traces_pos.append(st["pos"].clone())
+        traces_slot.append(st["slot"].clone())
+        traces_alive.append(was_alive & ~st["crashed"])
+    trace = {
+        "pos": torch.stack(traces_pos, 2),       # (E, P, T, 2)
+        "slot": torch.stack(traces_slot, 2),     # (E, P, T)
+        "valid": torch.stack(traces_alive, 2),   # (E, P, T) point faisant partie du tracé
+    }
+    return st, trace
+
+
+REGLAGES_NOTE = {
+    "echelle_ressemblance_mm": 0.3,
+    "penalite_couche_mm": 1.0,
+    "penalite_collision": 10.0,
+    "penalite_via": 3.0,
+    "facteur_non_arrivee": 0.3,
+}
+
+
+def noter_lot(lot, st, trace, r=REGLAGES_NOTE):
+    """Même principe que notation.score, mais calculé en lot sur GPU.
+
+    Les angles interdits n'ont pas besoin d'être pénalisés : le simulateur les rend impossibles.
+    Renvoie les notes (E, P).
+    """
+    E, P, T, _ = trace["pos"].shape
+    notes = torch.zeros((E, P), device=lot.device)
+    ecarts = torch.zeros((E, P), device=lot.device)
+    for e in range(E):
+        m = lot.ref_mask[e]
+        ref = lot.ref[e, m]                                       # (M, 3)
+        pts = trace["pos"][e]                                     # (P, T, 2)
+        valid = trace["valid"][e]                                 # (P, T)
+        d = torch.cdist(pts.reshape(P * T, 2), ref[:, :2]).reshape(P, T, -1)
+        d = d + r["penalite_couche_mm"] * (trace["slot"][e][..., None] != ref[None, None, :, 2].long())
+        big = torch.tensor(1e3, device=lot.device)
+        da = torch.where(valid, d.min(-1).values, torch.zeros_like(valid, dtype=torch.float))
+        da = da.sum(-1) / valid.sum(-1).clamp_min(1)
+        db = torch.where(valid[..., None], d, big).min(1).values.mean(-1)
+        ecart = (da + db) / 2
+        ecarts[e] = ecart
+        ress = 100 * torch.exp(-ecart / r["echelle_ressemblance_mm"])
+        pen = r["penalite_collision"] * st["crashed"][e].float() + r["penalite_via"] * (st["nvia"][e] - lot.ref_vias[e]).abs()
+        note = (ress - pen).clamp_min(0)
+        notes[e] = torch.where(st["arrived"][e], note, note * r["facteur_non_arrivee"])
+    return notes, ecarts
+
+
+def trace_vers_chemin(lot, trace, e, p, copper):
+    """Convertit la trace d'un réseau en tracé [[x, y, couche], ...] simplifié."""
+    inv = {}
+    for l in copper:
+        k = emplacement(l, copper)
+        if k is not None:
+            inv[k] = l
+    pos = trace["pos"][e, p].cpu().numpy()
+    slot = trace["slot"][e, p].cpu().numpy()
+    valid = trace["valid"][e, p].cpu().numpy()
+    pts = [[float(pos[t, 0]), float(pos[t, 1]), inv.get(int(slot[t]), "F.Cu")] for t in range(len(pos)) if valid[t]]
+    # Supprime les doublons et fusionne les points alignés
+    out = []
+    for q in pts:
+        if out and abs(out[-1][0] - q[0]) < 1e-6 and abs(out[-1][1] - q[1]) < 1e-6 and out[-1][2] == q[2]:
+            continue
+        if len(out) >= 2 and out[-1][2] == q[2] == out[-2][2]:
+            a, b = out[-2], out[-1]
+            cross = (b[0] - a[0]) * (q[1] - b[1]) - (b[1] - a[1]) * (q[0] - b[0])
+            dot = (b[0] - a[0]) * (q[0] - b[0]) + (b[1] - a[1]) * (q[1] - b[1])
+            if abs(cross) < 1e-6 and dot > 0:
+                out[-1] = q
+                continue
+        out.append(q)
+    return out

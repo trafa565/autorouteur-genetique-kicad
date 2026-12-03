@@ -1,0 +1,237 @@
+"""Entraînement par algorithme génétique.
+
+À chaque génération :
+1. on tire au hasard un lot d'exercices (avec retrait aléatoire de pistes remplacées par le chevelu) ;
+2. chaque individu de la population route tous les exercices du lot ;
+3. chaque individu reçoit la moyenne de ses notes (0 à 100) ;
+4. les meilleurs (élite) sont gardés tels quels ;
+5. les autres places sont remplies par des enfants : deux parents tirés parmi les meilleurs,
+   croisement couche par couche, puis mutation (petit bruit aléatoire sur les poids).
+   Chaque individu porte sa propre force de mutation, qui évolue elle aussi.
+
+Tout l'état (population, historique) est sauvegardé régulièrement : l'entraînement
+reprend là où il s'était arrêté.
+"""
+from dataclasses import dataclass, field, asdict
+import concurrent.futures as cf
+import json
+import math
+import os
+import random
+import time
+
+import torch
+
+from . import donnees, reseau, simulateur as sim
+
+
+@dataclass
+class Config:
+    population: int = 128
+    exercices_par_generation: int = 24
+    part_elite: float = 0.06
+    part_parents: float = 0.25
+    mutation_initiale: float = 0.02
+    longueur_max_mm: float = 30.0       # on commence par les pistes courtes (réglable)
+    carte_evaluation: str = "auto"      # carte gardée de côté pour l'évaluation (commune à tous les modes)
+    augmentation: bool = True           # rotations 90/180/270° et miroirs (×8)
+    depart: str = ""                    # modèle de départ (ex. issu de l'imitation) : mode hybride
+    validation_tous_les: int = 25
+    sauvegarde_tous_les: int = 10
+    graine: int = 0
+    vision: str = "3vues"               # voir simulateur.VISIONS : 3vues, unique_025, unique_01
+
+
+# Les données (chargement, carte d'évaluation, augmentation) sont communes aux deux modes
+Donnees = donnees.Donnees
+
+
+# ===================================================================== algorithme
+
+@dataclass
+class Etat:
+    generation: int = 0
+    historique: list = field(default_factory=list)
+    meilleure_validation: float = -1.0
+    reference_instinct: float = None
+    temps_total_s: float = 0.0
+
+
+class Entraineur:
+    def __init__(self, d, dossier_modeles, cfg=None, device=None):
+        self.cfg = cfg or Config()
+        self.d = d
+        self.dir = dossier_modeles
+        os.makedirs(self.dir, exist_ok=True)
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        sim.set_vision(self.cfg.vision)
+        self.rng = random.Random(self.cfg.graine)
+        self.etat = Etat()
+        self.gen_torch = torch.Generator(device=self.device).manual_seed(self.cfg.graine)
+        if not self.charger():
+            P = self.cfg.population
+            if self.cfg.depart:
+                # Mode hybride : toute la population part du réseau appris par imitation,
+                # avec de petites variations (l'individu n°0 en est une copie exacte)
+                g0, _ = donnees.charger_modele(self.cfg.depart, self.device)
+                self.pop = g0[None].repeat(P, 1)
+                self.pop[1:] += self.cfg.mutation_initiale * torch.randn(
+                    self.pop[1:].shape, device=self.device, generator=self.gen_torch)
+            else:
+                self.pop = reseau.init_population(P, self.device, self.gen_torch)
+            self.sigma = torch.full((P,), self.cfg.mutation_initiale, device=self.device)
+        self._eval = None
+
+    # --------------------------------------------------------------- sauvegarde
+    def chemin(self, nom):
+        return os.path.join(self.dir, nom)
+
+    def sauver(self):
+        tmp = self.chemin("population.pt.tmp")
+        torch.save({"pop": self.pop.cpu(), "sigma": self.sigma.cpu(), "config": asdict(self.cfg),
+                    "nb_poids": reseau.nb_poids(), "vision": sim.VISION}, tmp)
+        os.replace(tmp, self.chemin("population.pt"))
+        with open(self.chemin("etat.json"), "w", encoding="utf-8") as f:
+            json.dump(asdict(self.etat), f, indent=1)
+
+    def charger(self):
+        p = self.chemin("population.pt")
+        if not os.path.exists(p):
+            return False
+        data = torch.load(p, map_location=self.device)
+        if data.get("nb_poids") != reseau.nb_poids() or data.get("vision", "3vues") != sim.VISION:
+            print("  ! la population sauvegardée ne correspond pas au réseau actuel : nouveau départ")
+            return False
+        self.pop, self.sigma = data["pop"].to(self.device), data["sigma"].to(self.device)
+        if self.pop.shape[0] != self.cfg.population:
+            print(f"  ! population sauvegardée de {self.pop.shape[0]} individus : on garde cette taille")
+            self.cfg.population = self.pop.shape[0]
+        with open(self.chemin("etat.json"), encoding="utf-8") as f:
+            self.etat = Etat(**json.load(f))
+        return True
+
+    # --------------------------------------------------------------- évaluation
+    def evaluer(self, genes, problemes):
+        """Notes moyennes (P,) de chaque individu sur une liste de problèmes."""
+        with torch.no_grad():
+            lot = sim.Lot(problemes, self.device)
+            st, trace = sim.rollout(lot, reseau.politique(genes), genes.shape[0])
+            notes, _ = sim.noter_lot(lot, st, trace)
+        return notes.mean(0), notes, st, trace, lot
+
+    # --------------------------------------------------------------- une génération
+    def generation(self, problemes):
+        cfg = self.cfg
+        P = self.pop.shape[0]
+        fit, notes, st, _, _ = self.evaluer(self.pop, problemes)
+        order = torch.argsort(fit, descending=True)
+        n_elite = max(1, int(cfg.part_elite * P))
+        n_par = max(2, int(cfg.part_parents * P))
+        parents = order[:n_par]
+
+        new = [self.pop[order[:n_elite]]]
+        new_sigma = [self.sigma[order[:n_elite]]]
+        n_child = P - n_elite
+        g = self.gen_torch
+        pa = parents[torch.randint(n_par, (n_child,), device=self.device, generator=g)]
+        pb = parents[torch.randint(n_par, (n_child,), device=self.device, generator=g)]
+        # Croisement couche par couche : chaque couche vient du parent A ou du parent B
+        child = self.pop[pa].clone()
+        i = 0
+        for _, shape in reseau.shapes():
+            n = math.prod(shape)
+            take_b = torch.rand(n_child, device=self.device, generator=g) < 0.5
+            child[take_b, i:i + n] = self.pop[pb[take_b], i:i + n]
+            i += n
+        # Mutation auto-adaptative
+        sig = self.sigma[pa] * torch.exp(0.2 * torch.randn(n_child, device=self.device, generator=g))
+        sig = sig.clamp(1e-4, 0.2)
+        child += sig[:, None] * torch.randn(child.shape, device=self.device, generator=g)
+        new.append(child)
+        new_sigma.append(sig)
+        self.pop = torch.cat(new)
+        self.sigma = torch.cat(new_sigma)
+
+        return {
+            "generation": self.etat.generation,
+            "meilleur": round(float(fit[order[0]]), 2),
+            "moyenne": round(float(fit.mean()), 2),
+            "arrivee_meilleur_pct": round(100 * float(st["arrived"][:, order[0]].float().mean()), 1),
+            "collision_meilleur_pct": round(100 * float(st["crashed"][:, order[0]].float().mean()), 1),
+            "mutation_moyenne": round(float(self.sigma.mean()), 5),
+        }
+
+    def valider(self, genes=None):
+        """Note du meilleur individu (l'élite n°1) sur la carte d'évaluation, jamais vue."""
+        if self._eval is None:
+            self._eval = self.d.problemes_evaluation()
+        if not self._eval:
+            return None
+        genes = self.pop[:1] if genes is None else genes
+        note, _, _ = donnees.evaluer(genes, self._eval, self.device)
+        return note
+
+    def reference_instinct(self):
+        """Note d'un réseau « vide » qui suit seulement son instinct (aller droit vers la cible).
+        C'est le point de comparaison : l'IA doit faire mieux pour imiter votre style."""
+        return self.valider(donnees.genes_instinct(self.device))
+
+    # --------------------------------------------------------------- boucle
+    def entrainer(self, fin_epoch, journal=print):
+        """Boucle jusqu'à l'heure `fin_epoch` (secondes depuis 1970)."""
+        cfg = self.cfg
+        items = self.d.train
+        if not items:
+            journal("Aucun exercice disponible.")
+            return
+        journal(f"Entraînement génétique sur {self.device} : {len(items)} exercices, carte d'évaluation "
+                f"« {self.d.carte_evaluation} » ({len(self.d.eval_fixe)} exercices), population {self.pop.shape[0]}"
+                + (f", départ : {cfg.depart}" if cfg.depart else "") + ".")
+        journal(reseau.resume())
+        if self.etat.reference_instinct is None:
+            self.etat.reference_instinct = self.reference_instinct()
+        journal(f"Point de comparaison (aller droit vers la cible, sans apprentissage) : "
+                f"{self.etat.reference_instinct:.1f}/100 sur la carte d'évaluation")
+        journal({"type": "reference", "instinct": round(self.etat.reference_instinct, 2),
+                 "carte_evaluation": self.d.carte_evaluation})
+        if cfg.depart and self.etat.generation == 0 and self.etat.meilleure_validation < 0:
+            # Mode hybride : le réseau de départ est le premier « record » à battre
+            v = self.valider()
+            if v is not None:
+                self.etat.meilleure_validation = v
+                donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.pop[0], generation=0,
+                                      validation=v, mode="hybride")
+                journal({"type": "depart", "validation": round(v, 2)})
+        arret = self.chemin("ARRETER")
+        if os.path.exists(arret):
+            os.remove(arret)
+        pool = cf.ThreadPoolExecutor(1)
+
+        def next_batch():
+            return self.d.preparer(self.rng.sample(items, min(cfg.exercices_par_generation, len(items))), self.rng)
+
+        fut = pool.submit(next_batch)
+        while time.time() < fin_epoch and not os.path.exists(arret):
+            t0 = time.time()
+            pbs = fut.result()
+            fut = pool.submit(next_batch)  # le lot suivant se prépare pendant le calcul
+            info = self.generation(pbs)
+            self.etat.generation += 1
+            dt = time.time() - t0
+            self.etat.temps_total_s += dt
+            info["duree_s"] = round(dt, 2)
+            if self.etat.generation % cfg.validation_tous_les == 0:
+                v = self.valider()
+                info["validation"] = None if v is None else round(v, 2)
+                if v is not None and v > self.etat.meilleure_validation:
+                    self.etat.meilleure_validation = v
+                    donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.pop[0],
+                                          generation=self.etat.generation, validation=v,
+                                          mode="hybride" if cfg.depart else "genetique")
+                    info["nouveau_record"] = True
+            self.etat.historique.append(info)
+            journal(dict(info, type="generation"))
+            if self.etat.generation % cfg.sauvegarde_tous_les == 0:
+                self.sauver()
+        pool.shutdown(wait=False, cancel_futures=True)
+        self.sauver()
