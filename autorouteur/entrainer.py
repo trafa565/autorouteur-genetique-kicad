@@ -30,6 +30,9 @@ def parser():
     ap.add_argument("--sans-augmentation", action="store_true", help="pas de rotations ni de miroirs")
     ap.add_argument("--depart", help="modèle de départ (mode hybride), ex. essais\\imitation\\meilleur_modele.pt")
     ap.add_argument("--appareil", help="cuda ou cpu (par défaut : cuda si disponible)")
+    ap.add_argument("--demi-precision", action="store_true",
+                    help="convolutions en float16 sur GPU : environ 25 %% plus rapide en vision 3vues_xl, "
+                         "sans gain en 3vues ; décisions très légèrement différentes")
     return ap
 
 
@@ -44,6 +47,8 @@ def main(argv=None):
             setattr(cfg, attr, val)
     cfg.carte_evaluation = args.carte_evaluation
     cfg.augmentation = not args.sans_augmentation
+    if args.demi_precision:
+        cfg.demi_precision = True
 
     journal = commun.Journal(args.modeles)
     commun.ecrire_config(args.modeles, "hybride" if cfg.depart else "genetique", asdict(cfg))

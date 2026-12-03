@@ -120,9 +120,13 @@ def forward(genes, vues, scal):
     return torch.cat([logits[..., :8] + instinct * vers_cible, logits[..., 8:]], -1)
 
 
+DEMI_PRECISION = False   # convolutions en float16 sur GPU (plus rapide, décisions très légèrement différentes)
+
+
 def politique(genes):
     """Renvoie une fonction de décision utilisable par simulateur.rollout."""
     def choisir(vues, scal, masque, p0=0, p1=None):
-        logits = forward(genes[p0:p1], vues, scal)
-        return logits.masked_fill(~masque, -1e9).argmax(-1)
+        with torch.autocast("cuda", dtype=torch.float16, enabled=DEMI_PRECISION and genes.is_cuda):
+            logits = forward(genes[p0:p1], vues, scal)
+        return logits.float().masked_fill(~masque, -1e9).argmax(-1)
     return choisir

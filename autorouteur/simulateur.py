@@ -71,6 +71,9 @@ TYPES_SIGNAL = ["signal", "masse", "alimentation", "horloge", "paire_differentie
 NB_SCALAIRES = 3 + NB_COUCHES * 2 + (NB_DIRECTIONS + 1) + 3 + len(TYPES_SIGNAL)
 TOLERANCE_GRILLE = 0.05                 # mm, marge pour l'imprécision des cases
 MARGE_EXACT = 0.2                       # mm : près d'un obstacle, la distance est calculée exactement
+TUILE = 1.0                             # mm, côté des tuiles de l'index spatial des obstacles
+MARGE_INDEX = 0.5                       # mm ajoutés au rayon de recherche de l'index (sécurité)
+OBSTACLES_PAR_TUILE = 32                # au-delà, la tuile est « lourde » et traitée à part
 ACCROCHAGE_MM = 0.8                     # distance à partir de laquelle on finit automatiquement sur la pastille
 VIA_TAILLE = 0.6                        # mm, diamètre de via par défaut
 
@@ -420,24 +423,40 @@ class Lot:
             distc[e, :, 1:h + 1, 1:w + 1] = pb.dist_cuivre
         self.dist = torch.from_numpy(dist).to(device)
         self.dist_c = torch.from_numpy(distc).to(device)
-        # Obstacles exacts, rangés par couche : (E, M, 5) gélules et (E, M, 6) rectangles
+        # Obstacles exacts, rangés par couche : (couches, E, M, 5) gélules et (couches, E, M, 7)
+        # rectangles. Les lignes en trop sont des obstacles « très loin » ; la dernière ligne en
+        # est toujours un : c'est la case vide des listes de l'index spatial.
         LOIN = 1e6
-        self.caps_k, self.rects_k = [], []
+        self.origin = torch.tensor([[pb.origin[0] - CASE, pb.origin[1] - CASE] for pb in problemes],
+                                   dtype=torch.float32, device=device)
+        self.seuil_exact = float(max(max(pb.width / 2, pb.via_radius) + pb.clearance for pb in problemes)) + MARGE_EXACT
+        self.Ht = int(math.ceil(H * CASE / TUILE)) + 1
+        self.Wt = int(math.ceil(W * CASE / TUILE)) + 1
+        cl = [[pb.caps[pb.caps[:, 5 + k] > 0, :5] for pb in problemes] for k in range(NB_COUCHES)]
+        rl = [[pb.rects[pb.rects[:, 7 + k] > 0, :7] for pb in problemes] for k in range(NB_COUCHES)]
+        mc = max(len(c) for l in cl for c in l) + 1
+        mr = max(len(r) for l in rl for r in l) + 1
+        C = np.zeros((NB_COUCHES, E, mc, 5), np.float32)
+        C[..., :4] = LOIN
+        R = np.zeros((NB_COUCHES, E, mr, 7), np.float32)
+        R[..., :2] = LOIN
+        R[..., 2] = 1
         for k in range(NB_COUCHES):
-            cl = [pb.caps[pb.caps[:, 5 + k] > 0, :5] for pb in problemes]
-            rl = [pb.rects[pb.rects[:, 7 + k] > 0, :7] for pb in problemes]
-            mc = max(1, max(len(c) for c in cl))
-            mr = max(1, max(len(r) for r in rl))
-            C = np.zeros((E, mc, 5), np.float32)
-            C[:, :, :4] = LOIN
-            R = np.zeros((E, mr, 7), np.float32)
-            R[:, :, :2] = LOIN
-            R[:, :, 2] = 1
             for e in range(E):
-                C[e, :len(cl[e])] = cl[e]
-                R[e, :len(rl[e])] = rl[e]
-            self.caps_k.append(torch.from_numpy(C).to(device))
-            self.rects_k.append(torch.from_numpy(R).to(device))
+                C[k, e, :len(cl[k][e])] = cl[k][e]
+                R[k, e, :len(rl[k][e])] = rl[k][e]
+        self.caps = torch.from_numpy(C).to(device)
+        self.rects = torch.from_numpy(R).to(device)
+        # Boîtes englobantes (coin bas, coin haut) pour l'index spatial
+        a, b, r = self.caps[..., 0:2], self.caps[..., 2:4], self.caps[..., 4:5]
+        self.tuiles_c, self.lourd_c, self.table_c = self._index_spatial(
+            torch.minimum(a, b) - r, torch.maximum(a, b) + r, a[..., 0] < LOIN / 2)
+        ux, uy = self.rects[..., 2].abs(), self.rects[..., 3].abs()
+        hx, hy, rr = self.rects[..., 4], self.rects[..., 5], self.rects[..., 6]
+        ext = torch.stack([ux * hx + uy * hy + rr, uy * hx + ux * hy + rr], -1)
+        ctr = self.rects[..., 0:2]
+        self.tuiles_r, self.lourd_r, self.table_r = self._index_spatial(ctr - ext, ctr + ext, ctr[..., 0] < LOIN / 2)
+        self.a_des_tuiles_lourdes = self.table_c is not None or self.table_r is not None
         # Grilles de vision : une par taille de case utilisée dans les vues
         self.vues = []
         grilles = {}
@@ -457,7 +476,6 @@ class Lot:
             self.vues.append((grid, c, torch.stack(torch.meshgrid(o, o, indexing="ij"), -1), orig))
         self.type_signal = torch.tensor([pb.type_signal for pb in problemes], device=device)
         f = lambda v: torch.tensor(v, dtype=torch.float32, device=device)
-        self.origin = f([[pb.origin[0] - CASE, pb.origin[1] - CASE] for pb in problemes])
         self.start = f([pb.start for pb in problemes])
         self.target = f([pb.target for pb in problemes])
         self.width = f([pb.width for pb in problemes])
@@ -468,8 +486,8 @@ class Lot:
         self.ok_end = torch.from_numpy(np.stack([pb.ok_end for pb in problemes])).to(device)
         self.valid = torch.from_numpy(np.stack([pb.valid for pb in problemes])).to(device)
         self.ref_vias = f([pb.ref_vias for pb in problemes])
-        # Au-delà de cette distance (lue sur la grille rapide), aucun contrôle ne peut échouer
-        self.seuil_exact = float(max(max(pb.width / 2, pb.via_radius) + pb.clearance for pb in problemes)) + MARGE_EXACT
+        # self.seuil_exact (calculé plus haut) : au-delà de cette distance lue sur la grille
+        # rapide, aucun contrôle ne peut échouer
         M = max(len(pb.ref) for pb in problemes)
         ref = np.zeros((E, M, 3), np.float32)
         ref_mask = np.zeros((E, M), bool)
@@ -481,6 +499,68 @@ class Lot:
         self.max_steps = int(min(800, max(2 * pb.ref_length / PAS + 40 for pb in problemes)))
 
         self.dirs = DIRS.to(device)
+
+    # --------------------------------------------------------------- index spatial
+
+    def _index_spatial(self, lo, hi, reel):
+        """Range les obstacles par tuiles de TUILE mm. lo, hi (couches, E, M, 2) : boîtes
+        englobantes ; reel (couches, E, M) : faux pour les lignes de remplissage.
+
+        Pour chaque tuile, on garde les numéros des obstacles qui peuvent être à moins de
+        `seuil_exact + MARGE_INDEX` d'un point de la tuile, complétés par M - 1 (l'obstacle « très
+        loin »). Tous les obstacles assez proches pour compter sont dans la liste, donc les
+        contrôles d'isolement donnent exactement le même résultat qu'en testant toute la carte.
+
+        Renvoie :
+          - listes (couches, E, Ht, Wt, K) avec K <= OBSTACLES_PAR_TUILE ;
+          - lourd (couches, E, Ht, Wt) : -1, ou la ligne de `table` pour les rares tuiles qui ont
+            plus d'obstacles (une zone remplie découpée en nombreux segments, par exemple) ;
+          - table (nb tuiles lourdes, K lourd) : leurs listes complètes (None s'il n'y en a pas)."""
+        L, E, M = lo.shape[:3]
+        rayon = self.seuil_exact + MARGE_INDEX
+        o = self.origin[None, :, None, :]
+        t0 = torch.floor((lo - rayon - o) / TUILE).clamp(-1, 1e6).long()
+        t1 = torch.floor((hi + rayon - o) / TUILE).clamp(-1, 1e6).long()
+        t0[..., 0].clamp_(0, self.Wt - 1)
+        t1[..., 0].clamp_(0, self.Wt - 1)
+        t0[..., 1].clamp_(0, self.Ht - 1)
+        t1[..., 1].clamp_(0, self.Ht - 1)
+        xs = torch.arange(self.Wt, device=self.device)[:, None]
+        ys = torch.arange(self.Ht, device=self.device)[:, None]
+        reel = reel.clone()
+        reel[..., M - 1] = False
+        listes = []
+        for k in range(L):
+            for e in range(E):
+                xin = (t0[k, e, :, 0] <= xs) & (xs <= t1[k, e, :, 0]) & reel[k, e]   # (Wt, M)
+                yin = (t0[k, e, :, 1] <= ys) & (ys <= t1[k, e, :, 1])                # (Ht, M)
+                m = yin[:, None, :] & xin[None, :, :]                                # (Ht, Wt, M)
+                K = max(1, int(m.sum(-1).max()))
+                mf = m.to(torch.float16 if m.is_cuda else torch.float32)
+                idx = torch.topk(mf, K, dim=-1, sorted=True).indices   # les vrais obstacles en tête
+                listes.append(torch.where(m.gather(-1, idx), idx, torch.full_like(idx, M - 1)))
+        K = min(OBSTACLES_PAR_TUILE, max(l.shape[-1] for l in listes))
+        out = torch.full((L, E, self.Ht, self.Wt, K), M - 1, dtype=torch.long, device=self.device)
+        lourd = torch.full((L, E, self.Ht, self.Wt), -1, dtype=torch.long, device=self.device)
+        lignes = []
+        for i, l in enumerate(listes):
+            out[i // E, i % E, ..., :min(K, l.shape[-1])] = l[..., :K]
+            if l.shape[-1] > K:
+                trop = (l != M - 1).sum(-1) > K                       # (Ht, Wt)
+                ty, tx = trop.nonzero(as_tuple=True)
+                lourd[i // E, i % E, ty, tx] = torch.arange(len(ty), device=self.device) + sum(len(x) for x in lignes)
+                lignes.append(l[ty, tx])
+        if not lignes:
+            return out, lourd, None
+        Kl = max(x.shape[-1] for x in lignes)
+        table = torch.cat([torch.nn.functional.pad(x, (0, Kl - x.shape[-1]), value=M - 1) for x in lignes])
+        return out, lourd, table
+
+    def _tuile(self, pos):
+        """Indices (ty, tx) de la tuile de chaque point. pos (..., 2), origine par exercice déjà retirée."""
+        ty = torch.floor(pos[..., 1] / TUILE).clamp(-1, 1e6).long().clamp(0, self.Ht - 1)
+        tx = torch.floor(pos[..., 0] / TUILE).clamp(-1, 1e6).long().clamp(0, self.Wt - 1)
+        return ty, tx
 
     # --------------------------------------------------------------- observation
 
@@ -555,18 +635,32 @@ class Lot:
         sl = st["slot"][:, :, None, None].expand(E, P, NB_DIRECTIONS, n)
         d = self._dist_at(pts.reshape(E, -1, 2), sl.reshape(E, -1)).reshape(E, P, NB_DIRECTIONS, n)
         dir_ok &= (d >= need[..., None, None]).all(-1)
-        via_ok &= ~self._via_bloque(st["pos"])[..., None]
+        vb = self._via_bloque(st["pos"])
+        # Gardé pour step() : les pistes qui bougeront d'ici là (accrochage) ne posent pas de via
+        st["_via_bloque"] = vb
+        via_ok &= ~vb[..., None]
         return torch.cat([dir_ok, via_ok], -1)
 
     def _via_bloque(self, pos):
-        vneed = self.via_r[:, None] + self.clr[:, None]
-        bloque = torch.zeros(pos.shape[:2], dtype=torch.bool, device=self.device)
-        for k in range(NB_COUCHES):
-            kk = torch.full(pos.shape[:2], k, dtype=torch.long, device=self.device)
-            bloque |= self.valid[:, k, None] & (self._dist_at(pos, kk) < vneed)
-        return bloque
+        # Les 4 couches d'un seul coup
+        E, P = pos.shape[:2]
+        vneed = self.via_r[:, None, None] + self.clr[:, None, None]
+        kk = torch.arange(NB_COUCHES, device=self.device)[None, None, :].expand(E, P, NB_COUCHES)
+        pp = pos[:, :, None, :].expand(E, P, NB_COUCHES, 2)
+        d = self._dist_at(pp.reshape(E, -1, 2), kk.reshape(E, -1)).reshape(E, P, NB_COUCHES)
+        return (self.valid[:, None, :] & (d < vneed)).any(-1)
 
     def _autres_couches(self, slot):
+        """Pour chaque piste, les 3 autres couches où un via peut mener (E, P, 3), -1 si absente.
+        Ne dépend que de l'exercice et de la couche : lu dans une table calculée une fois."""
+        if not hasattr(self, "_table_autres"):
+            E = len(self.p)
+            k = torch.arange(NB_COUCHES, device=self.device)[None, :].expand(E, NB_COUCHES)
+            self._table_autres = self._calcul_autres_couches(k)                 # (E, couches, 3)
+        e = torch.arange(slot.shape[0], device=self.device)[:, None].expand_as(slot)
+        return self._table_autres[e, slot]
+
+    def _calcul_autres_couches(self, slot):
         E, P = slot.shape
         out = torch.full((E, P, 3), -1, dtype=torch.long, device=self.device)
         for i in range(3):
@@ -584,38 +678,59 @@ class Lot:
 
         Pour aller vite : une grille de 0,1 mm donne d'abord une distance approchée ; le calcul
         exact (géométrie réelle des pistes et pastilles) n'est fait que pour les points proches
-        d'un obstacle, là où la précision compte."""
+        d'un obstacle, là où la précision compte.
+
+        Le calcul exact ne teste que les obstacles de la tuile du point (index spatial), et il est
+        fait pour tous les points d'un coup, toutes couches confondues, sans tri préalable : le GPU
+        n'attend jamais le processeur. On garde ensuite la valeur exacte pour les points proches
+        et la valeur approchée pour les autres."""
         approx = self._grille(self.dist_c, pos, slots)
-        out = approx.clone()
+        E, N = slots.shape
         proche = approx < self.seuil_exact
-        if not proche.any():
-            return out
-        e_idx, n_idx = proche.nonzero(as_tuple=True)
-        p = pos[e_idx, n_idx][:, None, :]                       # (U, 1, 2)
-        sl = slots[e_idx, n_idx]
-        exact = torch.full(sl.shape, 1e3, device=self.device)
-        for k in range(NB_COUCHES):
-            sel = sl == k
-            if not sel.any():
-                continue
-            ek, pk = e_idx[sel], p[sel]
-            C = self.caps_k[k][ek]                               # (u, M, 5)
-            a, b, r = C[..., 0:2], C[..., 2:4], C[..., 4]
-            ab = b - a
-            l2 = (ab ** 2).sum(-1).clamp_min(1e-12)
-            t = (((pk - a) * ab).sum(-1) / l2).clamp(0, 1)
-            dc = ((pk - a - ab * t[..., None]) ** 2).sum(-1).sqrt() - r
-            R = self.rects_k[k][ek]                              # (u, M, 7)
-            q = pk - R[..., 0:2]
-            ux, uy = R[..., 2], R[..., 3]
-            lx = q[..., 0] * ux + q[..., 1] * uy
-            ly = -q[..., 0] * uy + q[..., 1] * ux
-            dx = (lx.abs() - R[..., 4]).clamp_min(0)
-            dy = (ly.abs() - R[..., 5]).clamp_min(0)
-            dr = (dx ** 2 + dy ** 2).sqrt() - R[..., 6]
-            exact[sel] = torch.minimum(dc.min(-1).values, dr.min(-1).values)
-        out[e_idx, n_idx] = exact
-        return out
+        e = torch.arange(E, device=self.device)[:, None].expand(E, N)
+        ty, tx = self._tuile(pos - self.origin[:, None, :])
+        K = self.tuiles_c.shape[-1] + self.tuiles_r.shape[-1]
+        bloc = max(1, min(N, int(4e6 // max(1, E * K))))
+        dc, dr = [], []
+        for n0 in range(0, N, bloc):
+            s = slice(n0, n0 + bloc)
+            p, sl, ee = pos[:, s, None, :], slots[:, s, None], e[:, s, None]
+            dc.append(self._d_gelules(p, self.caps[sl, ee, self.tuiles_c[slots[:, s], e[:, s], ty[:, s], tx[:, s]]]))
+            dr.append(self._d_rectangles(p, self.rects[sl, ee, self.tuiles_r[slots[:, s], e[:, s], ty[:, s], tx[:, s]]]))
+        dc = dc[0] if len(dc) == 1 else torch.cat(dc, 1)
+        dr = dr[0] if len(dr) == 1 else torch.cat(dr, 1)
+        if self.a_des_tuiles_lourdes:
+            # Rares points proches d'une tuile qui a trop d'obstacles : liste complète
+            for lourd, table, obst, f, d in ((self.lourd_c, self.table_c, self.caps, self._d_gelules, dc),
+                                             (self.lourd_r, self.table_r, self.rects, self._d_rectangles, dr)):
+                if table is None:
+                    continue
+                ligne = lourd[slots, e, ty, tx]
+                ei, ni = (proche & (ligne >= 0)).nonzero(as_tuple=True)
+                if len(ei):
+                    o = obst[slots[ei, ni][:, None], ei[:, None], table[ligne[ei, ni]]]   # (u, K lourd, .)
+                    d[ei, ni] = f(pos[ei, ni][:, None, :], o)
+        return torch.where(proche, torch.minimum(dc, dr), approx)
+
+    @staticmethod
+    def _d_gelules(pk, C):
+        """Distance des points pk (..., 1, 2) aux gélules C (..., K, 5) : minimum sur K."""
+        a, b, r = C[..., 0:2], C[..., 2:4], C[..., 4]
+        ab = b - a
+        l2 = (ab ** 2).sum(-1).clamp_min(1e-12)
+        t = (((pk - a) * ab).sum(-1) / l2).clamp(0, 1)
+        return (((pk - a - ab * t[..., None]) ** 2).sum(-1).sqrt() - r).min(-1).values
+
+    @staticmethod
+    def _d_rectangles(pk, R):
+        """Distance des points pk (..., 1, 2) aux rectangles arrondis R (..., K, 7) : minimum sur K."""
+        q = pk - R[..., 0:2]
+        ux, uy = R[..., 2], R[..., 3]
+        lx = q[..., 0] * ux + q[..., 1] * uy
+        ly = -q[..., 0] * uy + q[..., 1] * ux
+        dx = (lx.abs() - R[..., 4]).clamp_min(0)
+        dy = (ly.abs() - R[..., 5]).clamp_min(0)
+        return ((dx ** 2 + dy ** 2).sqrt() - R[..., 6]).min(-1).values
 
     def _grille(self, grid, pos, slots):
         E, P = pos.shape[:2]
@@ -679,7 +794,11 @@ class Lot:
         autres = self._autres_couches(st["slot"])
         vi = (action - NB_DIRECTIONS).clamp(min=0, max=2)
         newslot = torch.where(is_move, st["slot"], autres.gather(-1, vi[..., None])[..., 0].clamp(min=0))
-        via_hit = self._via_bloque(st["pos"])
+        # Déjà calculé par masque_actions sur les mêmes positions (les pistes déplacées par
+        # l'accrochage sont arrivées ou en fin de piste, donc hors du calcul ci-dessous)
+        via_hit = st.pop("_via_bloque", None)
+        if via_hit is None:
+            via_hit = self._via_bloque(st["pos"])
         # Si aucune action n'est possible (impasse), le masque est vide : la piste est bloquée
         crash = alive & (torch.where(is_move, hit, via_hit) | st.pop("_impasse", torch.zeros_like(hit)))
 

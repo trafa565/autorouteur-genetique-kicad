@@ -40,6 +40,7 @@ class Config:
     sauvegarde_tous_les: int = 10
     graine: int = 0
     vision: str = "3vues"               # voir simulateur.VISIONS : 3vues, unique_025, unique_01
+    demi_precision: bool = False        # convolutions en float16 : utile pour les grandes visions
 
 
 # Les données (chargement, carte d'évaluation, augmentation) sont communes aux deux modes
@@ -65,6 +66,7 @@ class Entraineur:
         os.makedirs(self.dir, exist_ok=True)
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         sim.set_vision(self.cfg.vision)
+        reseau.DEMI_PRECISION = bool(self.cfg.demi_precision)
         self.rng = random.Random(self.cfg.graine)
         self.etat = Etat()
         self.gen_torch = torch.Generator(device=self.device).manual_seed(self.cfg.graine)
