@@ -10,21 +10,30 @@ _TOKEN = re.compile(r'\(|\)|"(?:[^"\\]|\\.)*"|[^\s()"]+')
 
 def parse(text):
     """Transforme le texte d'un fichier KiCad en listes imbriquées."""
-    stack = [[]]
-    for m in _TOKEN.finditer(text):
-        tok = m.group(0)
-        if tok == "(":
-            stack.append([])
-        elif tok == ")":
-            node = stack.pop()
-            stack[-1].append(node)
-        elif tok[0] == '"':
-            stack[-1].append(tok[1:-1].replace('\\"', '"').replace("\\\\", "\\"))
+    # Boucle écrite pour la vitesse (le plugin KiCad relit la carte à chaque proposition)
+    pile = []
+    courant = []
+    for tok in _TOKEN.findall(text):
+        c = tok[0]
+        if c == "(":
+            pile.append(courant)
+            courant = []
+        elif c == ")":
+            if not pile:
+                raise ValueError("Fichier KiCad mal formé (parenthèses non équilibrées)")
+            parent = pile.pop()
+            parent.append(courant)
+            courant = parent
+        elif c == '"':
+            tok = tok[1:-1]
+            if "\\" in tok:
+                tok = tok.replace('\\"', '"').replace("\\\\", "\\")
+            courant.append(tok)
         else:
-            stack[-1].append(tok)
-    if len(stack) != 1 or not stack[0]:
+            courant.append(tok)
+    if pile or not courant:
         raise ValueError("Fichier KiCad mal formé (parenthèses non équilibrées)")
-    return stack[0][0]
+    return courant[0]
 
 
 def children(node, name):

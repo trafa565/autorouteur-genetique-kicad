@@ -316,6 +316,7 @@ class Fenetre:
         self.retours = queue.Queue()     # résultats des fils de calcul, traités par la fenêtre
         self.touche_appuyee = threading.Event()
         self.tours = 0
+        self.kicad_occupe = False
         R = lire_reglages()
 
         f = ttk.Frame(racine, padding=8)
@@ -346,7 +347,7 @@ class Fenetre:
         ttk.Checkbutton(f, text="Proposer à chaque sélection (pastille ou bout de piste)", variable=self.v_auto,
                         command=self.sauver_reglages).grid(row=3, column=0, columnspan=4, sticky="w")
         self.v_gpu = tk.BooleanVar(value=R["gpu"])
-        ttk.Checkbutton(f, text="Carte graphique (plus rapide, à éviter pendant un entraînement)", variable=self.v_gpu,
+        ttk.Checkbutton(f, text="Carte graphique (plus lente pour une seule piste : à laisser décochée)", variable=self.v_gpu,
                         command=lambda: (self.sauver_reglages(), self.charger_modele())).grid(row=4, column=0, columnspan=4, sticky="w")
         b = ttk.Frame(f)
         b.grid(row=5, column=0, columnspan=4, pady=6, sticky="we")
@@ -502,8 +503,19 @@ class Fenetre:
             self.tours += 1
             if self.pont and not self.occupe and self.tours % 5 == 0:
                 self.pont.nettoyer()
+            if self.kicad_occupe:
+                self.kicad_occupe = False
+                if self.v_etat.get().startswith("KiCad est occupé"):
+                    self.etat("KiCad est de nouveau disponible.")
         except Exception as e:  # noqa: BLE001 : KiCad fermé ou occupé
-            log("surveiller :", e)
+            if "busy" in str(e):
+                # Outil de routage (ou autre outil) actif : KiCad ne répond pas aux plugins
+                if not self.kicad_occupe and not self.occupe:
+                    self.etat("KiCad est occupé (outil de routage actif) : la proposition viendra dès qu'il "
+                              "répond de nouveau : terminez la piste (double-clic) ou quittez l'outil (Échap).")
+                self.kicad_occupe = True
+            else:
+                log("surveiller :", e)
         self.r.after(400, self.surveiller)
 
     def proposer(self, sel=None, pendant_trace=False):
@@ -526,8 +538,11 @@ class Fenetre:
             if not items:
                 return "Sélectionnez une pastille ou le dernier morceau de votre piste."
             it = items[0]
+            t0 = time.perf_counter()
             regles = pont.classe(it.net)
-            board = prop.carte_depuis_texte(pont.texte(), pont.nom_fichier(), regles.get("isolement"), pont.isolement_bord())
+            texte = pont.texte()
+            t_kicad = time.perf_counter() - t0
+            board = prop.carte_depuis_texte(texte, pont.nom_fichier(), regles.get("isolement"), pont.isolement_bord())
             noms = {v: k for k, v in board.nets.items()}
             net = noms.get(it.net.name)
             largeur = None
@@ -567,8 +582,12 @@ class Fenetre:
             r = prop.proposer(board, {"x": x, "y": y, "couche": couche, "net": net}, largeur=largeur, via=via)
             if "erreur" in r:
                 return r["erreur"]
+            t1 = time.perf_counter()
             pont.dessiner(r["chemin"], r["largeur"], via[0], calque)
-            r.update(net_nom=it.net.name, via=via)
+            r.update(net_nom=it.net.name, via=via, ms_kicad=round(1000 * (t_kicad + time.perf_counter() - t1)),
+                     ms_total=round(1000 * (time.perf_counter() - t0)))
+            log(f"proposition : {r['ms_total']} ms dont KiCad {r['ms_kicad']} ms, IA {r['duree_ms']} ms, "
+                f"{len(r['chemin'])} points, arrivée {r['arrive']}, {prop.device}")
             return r
 
         def fin(r):
@@ -578,7 +597,8 @@ class Fenetre:
                 self.etat(r)
             else:
                 self.resultat = r
-                self.etat(f"Proposition affichée ({r['duree_ms']} ms, piste de {r['largeur']:g} mm) : "
+                self.etat(f"Proposition affichée en {r['ms_total'] / 1000:.1f} s (IA {r['duree_ms'] / 1000:.1f} s, "
+                          f"échanges avec KiCad {r['ms_kicad'] / 1000:.1f} s), piste de {r['largeur']:g} mm : "
                           + (f"elle arrive sur la pastille. {self.v_touche.get()} ou « Accepter » pour la garder."
                              if r["arrive"] else "elle n'arrive pas jusqu'à la pastille (début de chemin seulement)."))
         self.lancer(f, fin)

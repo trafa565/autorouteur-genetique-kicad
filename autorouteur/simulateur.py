@@ -154,7 +154,7 @@ def _fill_capsule(mask, x0, y0, x1, y1, x2, y2, r, cell=CASE):
         return
     xs = x0 + (np.arange(ja, jb) + 0.5) * cell
     ys = y0 + (np.arange(ia, ib) + 0.5) * cell
-    X, Y = np.meshgrid(xs, ys)
+    X, Y = xs[None, :], ys[:, None]      # diffusion numpy : plus rapide que meshgrid
     vx, vy = x2 - x1, y2 - y1
     l2 = vx * vx + vy * vy
     if l2 > 0:
@@ -176,7 +176,8 @@ def _fill_pad(mask, x0, y0, p, cell=CASE, grow=0.0):
     ia, ib = int(max(0, (p.y - r - y0) // cell)), int(min(H, (p.y + r - y0) // cell + 2))
     if ja >= jb or ia >= ib:
         return
-    X, Y = np.meshgrid(x0 + (np.arange(ja, jb) + 0.5) * cell, y0 + (np.arange(ia, ib) + 0.5) * cell)
+    X = (x0 + (np.arange(ja, jb) + 0.5) * cell)[None, :]
+    Y = (y0 + (np.arange(ia, ib) + 0.5) * cell)[:, None]
     a = math.radians(p.angle)
     px, py = X - p.x, Y - p.y
     lx = px * math.cos(a) - py * math.sin(a)

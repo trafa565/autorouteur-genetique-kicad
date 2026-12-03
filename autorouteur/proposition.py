@@ -75,8 +75,9 @@ class Proposeur:
         if via:
             pb.via_radius = via[0] / 2
         lot = sim.Lot([pb], self.device)
-        lot.max_steps = int(min(1500, 4 * diag / sim.PAS + 80))
-        with torch.no_grad():
+        # Comme à l'entraînement : un réseau qui tourne en rond ne fait pas attendre
+        lot.max_steps = int(min(300, 2 * diag / sim.PAS + 40))
+        with torch.inference_mode():
             st, trace = sim.rollout(lot, reseau.politique(self.genes), 1)
         chemin = sim.trace_vers_chemin(lot, trace, 0, 0, board.copper_layers)
         return {"chemin": chemin, "arrive": bool(st["arrived"][0, 0]), "cible": list(cible), "largeur": largeur,
