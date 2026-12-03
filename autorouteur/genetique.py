@@ -91,7 +91,7 @@ class Entraineur:
     def sauver(self):
         tmp = self.chemin("population.pt.tmp")
         torch.save({"pop": self.pop.cpu(), "sigma": self.sigma.cpu(), "config": asdict(self.cfg),
-                    "nb_poids": reseau.nb_poids(), "vision": sim.VISION}, tmp)
+                    "nb_poids": reseau.nb_poids(), "vision": sim.VISION, "format_actions": sim.FORMAT_ACTIONS}, tmp)
         os.replace(tmp, self.chemin("population.pt"))
         with open(self.chemin("etat.json"), "w", encoding="utf-8") as f:
             json.dump(asdict(self.etat), f, indent=1)
@@ -101,6 +101,9 @@ class Entraineur:
         if not os.path.exists(p):
             return False
         data = torch.load(p, map_location=self.device)
+        if data.get("format_actions", 1) != sim.FORMAT_ACTIONS:
+            # On ne repart pas de zéro en silence : cela écraserait l'ancien essai
+            raise SystemExit(f"Impossible de reprendre cet essai : {sim.ANCIEN_FORMAT}")
         if data.get("nb_poids") != reseau.nb_poids() or data.get("vision", "3vues") != sim.VISION:
             print("  ! la population sauvegardée ne correspond pas au réseau actuel : nouveau départ")
             return False

@@ -24,7 +24,7 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import genetique, imitation, simulateur as sim
+from . import genetique, imitation, reseau, simulateur as sim
 
 ICI = os.path.dirname(os.path.abspath(__file__))
 RACINE = os.path.dirname(ICI)
@@ -99,6 +99,7 @@ def resume_essai(dossier, mesures):
         "debut": essai.get("debut"), "meilleure": meilleure, "instinct": instinct, "depart": depart,
         "iteration": None if derniere is None else derniere.get("generation", derniere.get("iteration")),
         "heures": round(temps / 3600, 2), "modele": os.path.exists(os.path.join(dossier, "meilleur_modele.pt")),
+        "ancien_format": essai.get("format_actions", 1) != sim.FORMAT_ACTIONS,
         "maj": os.path.getmtime(mj) if os.path.exists(mj) else None,
     }
 
@@ -177,8 +178,11 @@ def modele_de_depart(depart, essais, biblio):
         chemin = os.path.join(essais, nom, "meilleur_modele.pt")
     if not os.path.exists(chemin):
         raise ValueError(f"Modèle de départ introuvable : {depart}")
-    vision = torch.load(chemin, map_location="cpu", weights_only=True).get("vision", "3vues")
-    return chemin, vision
+    data = torch.load(chemin, map_location="cpu", weights_only=True)
+    raison = reseau.incompatibilite(data)
+    if raison:
+        raise ValueError(f"Modèle de départ {depart} : {raison}")
+    return chemin, data.get("vision", "3vues")
 
 
 def construire_etapes(p, essais, donnees, biblio=None):
@@ -242,6 +246,8 @@ def etapes_reprise(dossier, p, donnees):
     sa dernière sauvegarde (population ou réseau), son compteur et son meilleur modèle."""
     with open(os.path.join(dossier, "essai.json"), encoding="utf-8") as f:
         essai = json.load(f)
+    if essai.get("format_actions", 1) != sim.FORMAT_ACTIONS:
+        raise ValueError(f"Impossible de reprendre cet essai : {sim.ANCIEN_FORMAT}")
     mode, c = essai.get("mode"), essai.get("config", {})
     if p.get("jusqua"):
         if not re.match(r"^\d{1,2}:\d{2}$", p["jusqua"]):
@@ -409,7 +415,8 @@ class Application:
             if m["meilleur"] or m["actuel"]:
                 out.append({"nom": e["nom"], "mode": e["mode"], "vision": e["config"].get("vision"),
                             "meilleure": e["meilleure"], "iteration": e["iteration"], "en_cours": e["en_cours"],
-                            "carte_evaluation": evaluer.carte_evaluation_essai(d), "modeles": m, "debut": e.get("debut")})
+                            "carte_evaluation": evaluer.carte_evaluation_essai(d), "modeles": m, "debut": e.get("debut"),
+                            "ancien_format": e.get("ancien_format", False)})
         return out
 
 

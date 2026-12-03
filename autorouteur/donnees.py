@@ -185,14 +185,15 @@ def genes_instinct(device="cpu"):
 
 def sauver_modele(chemin, genes, **infos):
     tmp = chemin + ".tmp"
-    torch.save(dict(genes=genes.detach().reshape(-1).cpu(), nb_poids=reseau.nb_poids(), vision=sim.VISION, **infos), tmp)
+    torch.save(dict(genes=genes.detach().reshape(-1).cpu(), nb_poids=reseau.nb_poids(), vision=sim.VISION,
+                    format_actions=sim.FORMAT_ACTIONS, **infos), tmp)
     os.replace(tmp, chemin)
 
 
 def charger_modele(chemin, device="cpu"):
-    data = torch.load(chemin, map_location=device)
-    vision = data.get("vision", "3vues")
-    sim.set_vision(vision)
-    if data.get("nb_poids") != reseau.nb_poids():
-        raise ValueError(f"{chemin} : le modèle ne correspond pas au réseau actuel")
+    data = torch.load(chemin, map_location=device, weights_only=True)
+    raison = reseau.incompatibilite(data)
+    if raison:
+        raise ValueError(f"{os.path.basename(chemin)} : {raison}")
+    sim.set_vision(data.get("vision", "3vues"))
     return data["genes"].to(device), data

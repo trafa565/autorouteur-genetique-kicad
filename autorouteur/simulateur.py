@@ -19,8 +19,9 @@ Ce que voit le réseau à chaque pas (voir `observe`) :
   direction actuelle, nombre de vias posés, largeur de piste, type de signal
   (déduit du nom de l'équipotentielle : masse, alimentation, horloge, paire différentielle, analogique, signal).
 
-Les actions possibles (voir `ACTIONS`) : avancer dans l'une des 8 directions (multiples de 45°)
-ou poser un via vers une autre couche. Les virages de 90° ou plus sont masqués : impossibles.
+Les actions possibles : avancer dans l'une des 8 directions (multiples de 45°) d'un segment de
+0,05, 0,1, 0,5 ou 2 mm (32 choix), ou poser un via vers une autre couche (3 choix). Les virages
+de 90° ou plus et les segments qui violeraient l'isolement sont masqués : impossibles.
 """
 import math
 import random
@@ -34,7 +35,18 @@ import torch
 from . import pcb as pcbmod
 
 CASE = 0.1          # mm, résolution des grilles internes
-PAS = 0.25          # mm, longueur d'un pas de la tête de piste
+# Longueurs de segment au choix du réseau (mm). Un pas en diagonale avance de cette longueur
+# en X ET en Y (comme une piste à 45° tracée sur une grille) : la tête reste toujours sur une
+# grille de 0,05 mm partant du centre de la pastille de départ.
+LONGUEURS = (0.05, 0.1, 0.5, 2.0)
+GRILLE = 0.05       # mm, pas de la grille des positions (plus petite longueur)
+PAS = 0.25          # mm, pas de référence : nombre max de pas d'un exercice, échantillonnage des notes
+PAS_REF = 0.1       # mm, écart entre les points de votre tracé utilisés par la note et le professeur
+# Format des actions : 1 = 8 directions par pas de 0,25 mm (anciens modèles, incompatibles),
+# 2 = 8 directions x 4 longueurs. Enregistré dans chaque modèle et chaque essai.
+FORMAT_ACTIONS = 2
+ANCIEN_FORMAT = ("modèle de l'ancien format (pas fixes de 0,25 mm) : il ne marche plus avec les "
+                 "nouveaux pas de 0,05 / 0,1 / 0,5 / 2 mm. Lancez un nouvel essai.")
 # Ce que « voit » le réseau. Chaque vue = (nombre de cases de côté, taille d'une case en mm).
 # Toutes les vues sont centrées sur la tête de piste.
 VISIONS = {
@@ -64,16 +76,20 @@ def vision():
     return VISIONS[VISION]
 NB_COUCHES = 4
 NB_DIRECTIONS = 8
-NB_ACTIONS = NB_DIRECTIONS + 3          # 8 directions + via vers l'une des 3 autres couches
+NB_LONGUEURS = len(LONGUEURS)
+NB_MOUVEMENTS = NB_DIRECTIONS * NB_LONGUEURS   # action a < NB_MOUVEMENTS : direction a % 8, longueur a // 8
+NB_ACTIONS = NB_MOUVEMENTS + 3          # + via vers l'une des 3 autres couches
 CANAUX_STATIQUES = 2 * NB_COUCHES + 1   # interdit x4, même équipotentielle x4, chevelu
 CANAUX = CANAUX_STATIQUES + 1           # + cible
 TYPES_SIGNAL = ["signal", "masse", "alimentation", "horloge", "paire_differentielle", "analogique"]
 NB_SCALAIRES = 3 + NB_COUCHES * 2 + (NB_DIRECTIONS + 1) + 3 + len(TYPES_SIGNAL)
 TOLERANCE_GRILLE = 0.05                 # mm, marge pour l'imprécision des cases
+MARGE_ECHANTILLON = 0.005               # mm, couvre l'écart entre deux points de contrôle d'un segment
 MARGE_EXACT = 0.2                       # mm : près d'un obstacle, la distance est calculée exactement
 TUILE = 1.0                             # mm, côté des tuiles de l'index spatial des obstacles
 MARGE_INDEX = 0.5                       # mm ajoutés au rayon de recherche de l'index (sécurité)
 OBSTACLES_PAR_TUILE = 32                # au-delà, la tuile est « lourde » et traitée à part
+COMPACTER_AU_DELA = 200_000             # points : au-delà, calcul exact seulement pour les points proches
 ACCROCHAGE_MM = 0.8                     # distance à partir de laquelle on finit automatiquement sur la pastille
 VIA_TAILLE = 0.6                        # mm, diamètre de via par défaut
 
@@ -97,8 +113,16 @@ def type_signal(nom):
     return 0
 
 
-# Directions : angle k*45°, Y vers le bas comme dans KiCad
+# Directions : angle k*45°, Y vers le bas comme dans KiCad (vecteurs unitaires)
 DIRS = torch.tensor([[math.cos(k * math.pi / 4), math.sin(k * math.pi / 4)] for k in range(8)])
+# Déplacement d'un pas « de longueur 1 » : (1, 0) en axe, (1, 1) en diagonale
+DEPL = torch.round(DIRS / DIRS.abs().max(-1, keepdim=True).values)
+# Vecteurs des NB_MOUVEMENTS actions de déplacement (NB_MOUVEMENTS, 2)
+MOUVEMENTS = torch.cat([DEPL * l for l in LONGUEURS])
+# Points de contrôle « grossiers » de l'isolement le long de chaque direction, en pas de grille
+# (0,05 mm en X/Y) : chaque longueur possible en fait partie (voir Lot._rayons_libres).
+POINTS_GROSSIERS = [1, 2, 5, 10, 15, 20, 25, 30, 35, 40]
+MARGE_CERTIFICAT = 0.08   # mm retirés aux distances avant de déclarer un intervalle libre sans contrôle fin
 
 
 def emplacement(layer, copper):
@@ -381,7 +405,7 @@ def preparer(board, ex, autres_exercices=(), nb_retires=0, rng=None, marge=None)
     for a, b in zip(path, path[1:]):
         if a[2] != b[2]:
             continue
-        n = max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / PAS)))
+        n = max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / PAS_REF)))
         for i in range(n + 1):
             t = i / n
             ref.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, slots[a[2]]))
@@ -499,6 +523,20 @@ class Lot:
         self.max_steps = int(min(800, max(2 * pb.ref_length / PAS + 40 for pb in problemes)))
 
         self.dirs = DIRS.to(device)
+        self.mouvements = MOUVEMENTS.to(device)
+        # Contrôle de l'isolement des déplacements (voir _rayons_libres), en pas de grille de 0,05 mm
+        fin_g = torch.tensor(POINTS_GROSSIERS)
+        debut_g = torch.cat([torch.zeros(1, dtype=torch.long), fin_g[:-1]])
+        self.depl = DEPL.to(device)
+        self.grossier = (DEPL[:, None, :] * GRILLE * fin_g[None, :, None]).to(device)          # (8, C, 2)
+        self.ecart_grossier = (DEPL.norm(dim=-1)[:, None] * GRILLE * (fin_g - debut_g)[None]).to(device)  # (8, C)
+        self.debut_grossier = debut_g.float().to(device)
+        nf = int((fin_g - debut_g).max()) - 1
+        fins = torch.full((len(fin_g), max(1, nf)), -1.0)
+        for i, (a, b) in enumerate(zip(debut_g.tolist(), fin_g.tolist())):
+            fins[i, :b - a - 1] = torch.arange(1, b - a).float()
+        self.fins = fins.to(device)
+        self.idx_longueurs = torch.tensor([POINTS_GROSSIERS.index(int(round(l / GRILLE))) for l in LONGUEURS], device=device)
 
     # --------------------------------------------------------------- index spatial
 
@@ -614,7 +652,7 @@ class Lot:
     # --------------------------------------------------------------- règles
 
     def masque_actions(self, st):
-        """Actions autorisées (E, P, 11)."""
+        """Actions autorisées (E, P, NB_ACTIONS) : 8 directions x 4 longueurs, puis 3 vias."""
         E, P = st["pos"].shape[:2]
         h = st["heading"]
         k = torch.arange(NB_DIRECTIONS, device=self.device)
@@ -626,20 +664,66 @@ class Lot:
         via_ok = (autres >= 0) & (st["since_via"][..., None] >= 2)
         # Comme le routeur interactif de KiCad : les mouvements qui violeraient l'isolement
         # sont refusés. Le réseau choisit seulement parmi les mouvements légaux.
-        need = self.width[:, None] / 2 + self.clr[:, None]
-        # Les 8 directions x 5 points de contrôle, calculés d'un seul coup
-        E, P = st["pos"].shape[:2]
-        n = 5
-        frac = torch.arange(1, n + 1, device=self.device).float() / n
-        pts = st["pos"][:, :, None, None, :] + PAS * self.dirs[None, None, :, None, :] * frac[None, None, None, :, None]
-        sl = st["slot"][:, :, None, None].expand(E, P, NB_DIRECTIONS, n)
-        d = self._dist_at(pts.reshape(E, -1, 2), sl.reshape(E, -1)).reshape(E, P, NB_DIRECTIONS, n)
-        dir_ok &= (d >= need[..., None, None]).all(-1)
+        need = self.width[:, None] / 2 + self.clr[:, None] + MARGE_ECHANTILLON
+        libre = self._rayons_libres(st["pos"], st["slot"], need)              # (E, P, 8, 4)
+        mv_ok = libre & dir_ok[..., None]                                    # (E, P, 8, 4)
+        mv_ok = mv_ok.permute(0, 1, 3, 2).reshape(E, P, NB_MOUVEMENTS)       # longueur puis direction
         vb = self._via_bloque(st["pos"])
-        # Gardé pour step() : les pistes qui bougeront d'ici là (accrochage) ne posent pas de via
+        # Gardés pour step() : les pistes qui bougeront d'ici là (accrochage) ne sont plus concernées
         st["_via_bloque"] = vb
+        st["_mv_ok"] = mv_ok
         via_ok &= ~vb[..., None]
-        return torch.cat([dir_ok, via_ok], -1)
+        return torch.cat([mv_ok, via_ok], -1)
+
+    def _rayons_libres(self, pos, slots, need):
+        """Pour chaque tête, chaque direction et chaque longueur : le segment respecte-t-il
+        l'isolement ? (E, P, 8, NB_LONGUEURS)
+
+        Contrôler un point tous les 0,05 mm jusqu'à 2 mm, dans 8 directions, coûterait 320 points
+        par tête et par pas. On contrôle d'abord quelques points (« grossiers ») : la distance d
+        mesurée en un point garantit qu'il n'y a aucun obstacle dans un disque de rayon d - need
+        autour de lui. Si les disques de deux points voisins se touchent, tout le segment entre eux
+        est libre. Seuls les intervalles qui frôlent un obstacle (disques trop petits) sont ensuite
+        contrôlés finement, tous les 0,05 mm, comme avant."""
+        E, P = pos.shape[:2]
+        D, C = NB_DIRECTIONS, self.grossier.shape[1]
+        pts = pos[:, :, None, None, :] + self.grossier[None, None]                       # (E, P, 8, C, 2)
+        sl = slots[:, :, None, None].expand(E, P, D, C)
+        d = self._dist_at(pts.reshape(E, -1, 2), sl.reshape(E, -1)).reshape(E, P, D, C)
+        d0 = self._dist_at(pos, slots)[:, :, None, None].expand(E, P, D, 1)             # la tête elle-même
+        d = torch.cat([d0, d], -1)                                                      # (E, P, 8, C+1)
+        nd = need[..., None, None]
+        ok = d >= nd
+        marge = (d - nd - MARGE_CERTIFICAT).clamp_min(0)
+        deux_ok = ok[..., :-1] & ok[..., 1:]                                            # intervalle i : point i -> i+1
+        certain = deux_ok & (marge[..., :-1] + marge[..., 1:] >= self.ecart_grossier)
+        libre = certain.clone()
+        douteux = deux_ok & ~certain
+        e_i, p_i, k_i, i_i = douteux.nonzero(as_tuple=True)
+        if len(e_i):
+            # Points fins (tous les 0,05 mm) à l'intérieur des intervalles douteux
+            f = self.fins[i_i]                                                          # (U, F) en pas de grille, -1 = rien
+            depart = pos[e_i, p_i] + self.depl[k_i] * GRILLE * self.debut_grossier[i_i, None]
+            fp = depart[:, None, :] + self.depl[k_i][:, None, :] * GRILLE * f.clamp_min(0)[..., None]
+            U, F = f.shape
+            fd = self._dist_points(fp.reshape(-1, 2), slots[e_i, p_i][:, None].expand(U, F).reshape(-1),
+                                   e_i[:, None].expand(U, F).reshape(-1)).reshape(U, F)
+            fin_ok = ((fd >= need.expand(E, P)[e_i, p_i][:, None]) | (f < 0)).all(-1)
+            libre[e_i, p_i, k_i, i_i] = fin_ok
+        libre = libre.int().cumprod(-1).bool()                                          # jusqu'au point i+1
+        return libre[..., self.idx_longueurs]
+
+    def _dist_points(self, pos, slots, e):
+        """Comme _dist_at, pour une liste de points d'exercices différents : pos (U, 2)."""
+        rel = pos - self.origin[e]
+        iy = torch.floor(rel[:, 1] / CASE).long().clamp(0, self.H - 1)
+        ix = torch.floor(rel[:, 0] / CASE).long().clamp(0, self.W - 1)
+        approx = self.dist_c[e, slots, iy, ix]
+        out = approx.clone()
+        (i,) = (approx < self.seuil_exact).nonzero(as_tuple=True)
+        if len(i):
+            out[i] = self._dist_cuivre_points(pos[i], slots[i], e[i])
+        return torch.minimum(out + 1e-3, self.dist[e, slots, iy, ix] + TOLERANCE_GRILLE)
 
     def _via_bloque(self, pos):
         # Les 4 couches d'un seul coup
@@ -687,6 +771,14 @@ class Lot:
         approx = self._grille(self.dist_c, pos, slots)
         E, N = slots.shape
         proche = approx < self.seuil_exact
+        if E * N > COMPACTER_AU_DELA:
+            # Beaucoup de points (masque des 32 déplacements) : la plupart sont loin de tout
+            # obstacle, on ne fait le calcul exact que pour les points proches.
+            ei, ni = proche.nonzero(as_tuple=True)
+            out = approx.clone()
+            if len(ei):
+                out[ei, ni] = self._dist_cuivre_points(pos[ei, ni], slots[ei, ni], ei)
+            return out
         e = torch.arange(E, device=self.device)[:, None].expand(E, N)
         ty, tx = self._tuile(pos - self.origin[:, None, :])
         K = self.tuiles_c.shape[-1] + self.tuiles_r.shape[-1]
@@ -711,6 +803,32 @@ class Lot:
                     o = obst[slots[ei, ni][:, None], ei[:, None], table[ligne[ei, ni]]]   # (u, K lourd, .)
                     d[ei, ni] = f(pos[ei, ni][:, None, :], o)
         return torch.where(proche, torch.minimum(dc, dr), approx)
+
+    def _dist_cuivre_points(self, pos, slots, e):
+        """Distance exacte pour une liste de points : pos (U, 2), slots (U,), e (U,) exercice."""
+        ty, tx = self._tuile(pos - self.origin[e])
+        K = self.tuiles_c.shape[-1] + self.tuiles_r.shape[-1]
+        U = pos.shape[0]
+        bloc = max(1, int(4e6 // max(1, K)))
+        out = []
+        for u0 in range(0, U, bloc):
+            s = slice(u0, u0 + bloc)
+            p, sl, ee = pos[s, None, :], slots[s], e[s]
+            dc = self._d_gelules(p, self.caps[sl[:, None], ee[:, None], self.tuiles_c[sl, ee, ty[s], tx[s]]])
+            dr = self._d_rectangles(p, self.rects[sl[:, None], ee[:, None], self.tuiles_r[sl, ee, ty[s], tx[s]]])
+            d = torch.minimum(dc, dr)
+            if self.a_des_tuiles_lourdes:
+                for lourd, table, obst, f in ((self.lourd_c, self.table_c, self.caps, self._d_gelules),
+                                              (self.lourd_r, self.table_r, self.rects, self._d_rectangles)):
+                    if table is None:
+                        continue
+                    ligne = lourd[sl, ee, ty[s], tx[s]]
+                    (i,) = (ligne >= 0).nonzero(as_tuple=True)
+                    if len(i):
+                        o = obst[sl[i][:, None], ee[i][:, None], table[ligne[i]]]
+                        d[i] = torch.minimum(d[i], f(p[i], o))
+            out.append(d)
+        return out[0] if len(out) == 1 else torch.cat(out)
 
     @staticmethod
     def _d_gelules(pk, C):
@@ -784,15 +902,21 @@ class Lot:
         # Les pistes qui s'accrochent ne bougent plus selon le réseau pendant ce pas.
         self._accrochage(st)
         alive = st["alive"] & ~st["finish"]
-        is_move = action < NB_DIRECTIONS
+        is_move = action < NB_MOUVEMENTS
+        am = action.clamp(min=0, max=NB_MOUVEMENTS - 1)
         # --- déplacements
-        dvec = self.dirs[action.clamp(max=NB_DIRECTIONS - 1)]
-        newpos = torch.where((alive & is_move)[..., None], st["pos"] + PAS * dvec, st["pos"])
-        need = self.width[:, None] / 2 + self.clr[:, None]
-        hit = ~self._pas_libre(st["pos"], newpos - st["pos"], st["slot"], need)
+        newpos = torch.where((alive & is_move)[..., None], st["pos"] + self.mouvements[am], st["pos"])
+        mv_ok = st.pop("_mv_ok", None)
+        if mv_ok is not None:
+            # Déjà contrôlé par masque_actions, sur les mêmes positions
+            hit = ~mv_ok.gather(-1, am[..., None])[..., 0]
+        else:
+            need = self.width[:, None] / 2 + self.clr[:, None] + MARGE_ECHANTILLON
+            n = int(round(self.mouvements.abs().max().item() / GRILLE))
+            hit = ~self._pas_libre(st["pos"], newpos - st["pos"], st["slot"], need, n)
         # --- vias
         autres = self._autres_couches(st["slot"])
-        vi = (action - NB_DIRECTIONS).clamp(min=0, max=2)
+        vi = (action - NB_MOUVEMENTS).clamp(min=0, max=2)
         newslot = torch.where(is_move, st["slot"], autres.gather(-1, vi[..., None])[..., 0].clamp(min=0))
         # Déjà calculé par masque_actions sur les mêmes positions (les pistes déplacées par
         # l'accrochage sont arrivées ou en fin de piste, donc hors du calcul ci-dessous)
@@ -804,7 +928,8 @@ class Lot:
 
         upd = alive & ~crash
         st["pos"] = torch.where(upd[..., None], newpos, st["pos"])
-        st["heading"] = torch.where(upd, torch.where(is_move, action, torch.full_like(action, NB_DIRECTIONS)), st["heading"])
+        st["heading"] = torch.where(upd, torch.where(is_move, am % NB_DIRECTIONS, torch.full_like(action, NB_DIRECTIONS)),
+                                    st["heading"])
         st["slot"] = torch.where(upd, newslot, st["slot"])
         st["nvia"] = st["nvia"] + (upd & ~is_move).float()
         st["since_via"] = torch.where(upd & ~is_move, torch.zeros_like(st["since_via"]), st["since_via"] + 1)
@@ -818,6 +943,23 @@ class Lot:
 
     def _segment_libre(self, a, b, slot, need, n=24):
         return self._pas_libre(a, b - a, slot, need, n)
+
+    def _deux_segments_libres(self, quels, a, c, b, slot, need, n=24):
+        """Les segments a -> c puis c -> b respectent-ils l'isolement ? Calculé seulement pour
+        les têtes `quels` (E, P) : les autres valent Faux."""
+        out = torch.zeros_like(quels)
+        ei, pi = quels.nonzero(as_tuple=True)
+        if not len(ei):
+            return out
+        frac = torch.arange(1, n + 1, device=self.device).float() / n
+        A, C, B = a[ei, pi], c[ei, pi], b[ei, pi]
+        pts = torch.cat([A[:, None] + (C - A)[:, None] * frac[None, :, None],
+                         C[:, None] + (B - C)[:, None] * frac[None, :, None]], 1)   # (U, 2n, 2)
+        U = len(ei)
+        d = self._dist_points(pts.reshape(-1, 2), slot[ei, pi][:, None].expand(U, 2 * n).reshape(-1),
+                              ei[:, None].expand(U, 2 * n).reshape(-1)).reshape(U, 2 * n)
+        out[ei, pi] = (d >= need.expand_as(quels)[ei, pi][:, None]).all(-1)
+        return out
 
     def _accrochage(self, st):
         """Quand la tête est à moins de ACCROCHAGE_MM de la cible, on essaie de finir la piste
@@ -864,7 +1006,7 @@ class Lot:
             c = st["pos"] + v1
             ok = cand & ~trouve & dir_ok(premier_non_nul(v1, v2))
             # Virage entre les deux segments : 45° par construction (diagonale <-> axe)
-            ok &= self._segment_libre(st["pos"], c, st["slot"], need) & self._segment_libre(c, tgt, st["slot"], need)
+            ok &= self._deux_segments_libres(ok, st["pos"], c, tgt, st["slot"], need)
             coin = torch.where(ok[..., None], c, coin)
             trouve |= ok
         # Le coin devient la position ; au pas suivant on rejoint exactement la cible
@@ -921,6 +1063,9 @@ REGLAGES_NOTE = {
 }
 
 
+SOUS_POINTS_NOTE = 8   # points de contrôle de la note sur chaque segment proposé
+
+
 def noter_lot(lot, st, trace, r=REGLAGES_NOTE):
     """Même principe que notation.score, mais calculé en lot sur GPU.
 
@@ -930,17 +1075,39 @@ def noter_lot(lot, st, trace, r=REGLAGES_NOTE):
     E, P, T, _ = trace["pos"].shape
     notes = torch.zeros((E, P), device=lot.device)
     ecarts = torch.zeros((E, P), device=lot.device)
+    S = SOUS_POINTS_NOTE
+    fr = (torch.arange(S, device=lot.device).float() + 0.5) / S
     for e in range(E):
         m = lot.ref_mask[e]
         ref = lot.ref[e, m]                                       # (M, 3)
-        pts = trace["pos"][e]                                     # (P, T, 2)
-        valid = trace["valid"][e]                                 # (P, T)
-        d = torch.cdist(pts.reshape(P * T, 2), ref[:, :2]).reshape(P, T, -1)
-        d = d + r["penalite_couche_mm"] * (trace["slot"][e][..., None] != ref[None, None, :, 2].long())
-        big = torch.tensor(1e3, device=lot.device)
-        da = torch.where(valid, d.min(-1).values, torch.zeros_like(valid, dtype=torch.float))
-        da = da.sum(-1) / valid.sum(-1).clamp_min(1)
-        db = torch.where(valid[..., None], d, big).min(1).values.mean(-1)
+        rc = ref[:, 2].long()
+        # Les segments de la piste proposée : du point t-1 au point t (le 1er est un point seul).
+        # Ils peuvent mesurer jusqu'à 2,8 mm : on les note sur toute leur longueur, pas seulement
+        # à leurs extrémités.
+        bloc = max(1, int(3e7 // max(1, T * S * len(ref))))
+        da_l, db_l = [], []
+        for p0 in range(0, P, bloc):
+            b = trace["pos"][e, p0:p0 + bloc]                     # (p, T, 2)
+            n = b.shape[0]
+            a = torch.cat([b[:, :1], b[:, :-1]], 1)
+            sl = trace["slot"][e, p0:p0 + bloc]                   # (p, T)
+            valid = trace["valid"][e, p0:p0 + bloc]               # (p, T)
+            lg = (b - a).norm(dim=-1)
+            poids = torch.where(valid, lg.clamp_min(PAS_REF), torch.zeros_like(lg))   # un point seul compte comme 0,1 mm
+            # da : écart moyen de la piste proposée à la vôtre (points répartis le long de chaque segment)
+            sp = a[:, :, None, :] + (b - a)[:, :, None, :] * fr[None, None, :, None]   # (p, T, S, 2)
+            d = torch.cdist(sp.reshape(n, T * S, 2), ref[None, :, :2].expand(n, -1, 2)).reshape(n, T, S, -1)
+            d = d + r["penalite_couche_mm"] * (sl[:, :, None, None] != rc).float()
+            da_l.append((d.min(-1).values.mean(-1) * poids).sum(-1) / poids.sum(-1).clamp_min(1e-6))
+            del d
+            # db : pour chaque point de votre piste, distance au segment proposé le plus proche
+            ab = (b - a)[:, None]                                 # (p, 1, T, 2)
+            q = ref[None, :, None, :2] - a[:, None]               # (p, M, T, 2)
+            t = ((q * ab).sum(-1) / (ab ** 2).sum(-1).clamp_min(1e-12)).clamp(0, 1)
+            dseg = (q - ab * t[..., None]).norm(dim=-1)
+            dseg = dseg + r["penalite_couche_mm"] * (sl[:, None, :] != rc[None, :, None]).float()
+            db_l.append(dseg.masked_fill(~valid[:, None, :], 1e3).min(-1).values.mean(-1))
+        da, db = torch.cat(da_l), torch.cat(db_l)
         ecart = (da + db) / 2
         ecarts[e] = ecart
         ress = 100 * torch.exp(-ecart / r["echelle_ressemblance_mm"])

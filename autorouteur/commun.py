@@ -38,6 +38,22 @@ class Journal:
         self.txt.flush()
 
 
+def format_essai(dossier):
+    """Format des actions d'un essai (voir simulateur.FORMAT_ACTIONS) : 1 pour les essais créés
+    avant les longueurs de segment variables, None si l'essai n'existe pas encore."""
+    p = os.path.join(dossier, "essai.json")
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        return json.load(f).get("format_actions", 1)
+
+
 def ecrire_config(dossier, mode, cfg_dict):
+    from .simulateur import FORMAT_ACTIONS, ANCIEN_FORMAT
+    fmt = format_essai(dossier)
+    if fmt is not None and fmt != FORMAT_ACTIONS:
+        # Un ancien essai ne peut pas être repris : on le laisse intact
+        raise SystemExit(f"Impossible de reprendre cet essai : {ANCIEN_FORMAT}")
     with open(os.path.join(dossier, "essai.json"), "w", encoding="utf-8") as f:
-        json.dump({"mode": mode, "config": cfg_dict, "debut": time.time()}, f, indent=1, ensure_ascii=False)
+        json.dump({"mode": mode, "config": cfg_dict, "debut": time.time(), "format_actions": FORMAT_ACTIONS},
+                  f, indent=1, ensure_ascii=False)

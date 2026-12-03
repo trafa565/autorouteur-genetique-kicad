@@ -8,7 +8,7 @@ Structure (elle s'adapte à la vision choisie, voir simulateur.VISIONS) :
   pour chaque vue (10 canaux x n x n cases) : une « tour » de convolutions 3x3 qui divisent
   la taille par 2 à chaque étage, jusqu'à 5 x 5 cases ou moins ;
   + 29 nombres (direction et distance de la cible, couches, direction actuelle, type de signal...)
-  -> couche dense -> 11 actions
+  -> couche dense -> 35 actions (8 directions x 4 longueurs de segment, + 3 vias)
   + un « instinct » qui pousse vers la cible (sa force est un gène, elle évolue aussi).
 
 Nombre de poids : voir `resume()` (il dépend de la vision choisie).
@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from . import simulateur as sim
-from .simulateur import CANAUX, NB_SCALAIRES, NB_ACTIONS, DIRS
+from .simulateur import CANAUX, NB_SCALAIRES, NB_ACTIONS, NB_MOUVEMENTS, MOUVEMENTS
 
 
 def _tour(n, largeur):
@@ -51,6 +51,25 @@ def shapes():
 
 def nb_poids():
     return sum(math.prod(s) for _, s in shapes())
+
+
+def incompatibilite(data):
+    """Pourquoi un modèle ou une sauvegarde (dict lu dans un .pt) ne peut pas servir avec le
+    simulateur actuel, ou None s'il est utilisable. Ne change pas la vision courante."""
+    if data.get("format_actions", 1) != sim.FORMAT_ACTIONS:
+        return sim.ANCIEN_FORMAT[0].upper() + sim.ANCIEN_FORMAT[1:]
+    vision = data.get("vision", "3vues")
+    if vision not in sim.VISIONS:
+        return f"Vision inconnue dans ce modèle : {vision}"
+    avant = sim.VISION
+    try:
+        sim.set_vision(vision)
+        attendu = nb_poids()
+    finally:
+        sim.set_vision(avant)
+    if data.get("nb_poids", attendu) != attendu:
+        return f"Ce modèle a {data.get('nb_poids')} poids, alors que la vision {vision} en demande {attendu}."
+    return None
 
 
 def resume():
@@ -114,10 +133,16 @@ def forward(genes, vues, scal):
     h = torch.cat(feats + [scal], -1)
     h = F.relu(torch.einsum("epi,pio->epo", h, w["d1.w"]) + w["d1.b"][None])
     logits = torch.einsum("epi,pio->epo", h, w["d2.w"]) + w["d2.b"][None]
-    # scal[..., :2] = direction de la cible ; DIRS = les 8 directions possibles
-    vers_cible = torch.einsum("epc,kc->epk", scal[..., :2], DIRS.to(scal.device))
+    # Instinct : chaque déplacement est noté par ce qu'il fait gagner vers la cible (en mm).
+    # Loin de la cible, le grand segment dans la bonne direction gagne ; tout près, un grand
+    # segment dépasserait la cible et un petit l'emporte.
+    # scal[..., :2] = direction de la cible, scal[..., 2] = log(1 + distance)
+    dist = torch.expm1(scal[..., 2:3])                                        # (E, P, 1)
+    cible = scal[..., :2] * dist                                              # vecteur vers la cible
+    mv = MOUVEMENTS.to(scal.device)                                           # (32, 2)
+    gain = dist - (cible[..., None, :] - mv).norm(dim=-1)                     # (E, P, 32)
     instinct = w["instinct"][None, :, :]
-    return torch.cat([logits[..., :8] + instinct * vers_cible, logits[..., 8:]], -1)
+    return torch.cat([logits[..., :NB_MOUVEMENTS] + instinct * gain, logits[..., NB_MOUVEMENTS:]], -1)
 
 
 DEMI_PRECISION = False   # convolutions en float16 sur GPU (plus rapide, décisions très légèrement différentes)

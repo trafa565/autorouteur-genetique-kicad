@@ -41,7 +41,9 @@ class Bibliotheque:
                 data = torch.load(p, map_location="cpu", weights_only=True)
             except Exception:  # noqa: BLE001 : fichier abîmé, on l'ignore
                 continue
+            raison = reseau.incompatibilite(data)
             out.append({"nom": f[:-3], "vision": data.get("vision", "3vues"), "mode": data.get("mode"),
+                        "compatible": raison is None, "raison": raison,
                         "note": data.get("validation"), "carte_evaluation": data.get("carte_evaluation"),
                         "source": data.get("source"), "date": data.get("date", os.path.getmtime(p)),
                         "taille_ko": round(os.path.getsize(p) / 1024)})
@@ -69,6 +71,9 @@ class Bibliotheque:
         else:
             raise ValueError("modèle inconnu")
         data = torch.load(src, map_location="cpu", weights_only=True)
+        raison = reseau.incompatibilite(data)
+        if raison:
+            raise ValueError(raison)
         data.update(source=f"{os.path.basename(dossier_essai)} ({'meilleur modèle' if modele == 'meilleur' else 'dernier réseau'})",
                     date=time.time())
         if not data.get("carte_evaluation"):
@@ -89,20 +94,15 @@ class Bibliotheque:
         if not isinstance(data, dict) or not torch.is_tensor(data.get("genes")):
             raise ValueError("Ce fichier .pt ne contient pas de modèle de l'autorouteur (pas de « genes »).")
         vision = data.get("vision", "3vues")
-        if vision not in sim.VISIONS:
-            raise ValueError(f"Vision inconnue dans ce modèle : {vision}")
-        avant = sim.VISION
-        try:
-            sim.set_vision(vision)
-            attendu = reseau.nb_poids()
-        finally:
-            sim.set_vision(avant)
         genes = data["genes"].reshape(-1).float()
-        if genes.numel() != attendu:
-            raise ValueError(f"Ce modèle a {genes.numel()} poids, alors que la vision {vision} en demande {attendu}.")
+        # Le nombre de poids est vérifié sur le tenseur lui-même, pas sur ce que dit le fichier
+        raison = reseau.incompatibilite(dict(data, nb_poids=genes.numel()))
+        if raison:
+            raise ValueError(raison)
+        attendu = genes.numel()
         data = {k: v for k, v in data.items() if k in ("mode", "validation", "generation", "iteration",
                                                          "carte_evaluation", "source")}
-        data.update(genes=genes, nb_poids=attendu, vision=vision, date=time.time())
+        data.update(genes=genes, nb_poids=attendu, vision=vision, date=time.time(), format_actions=sim.FORMAT_ACTIONS)
         data.setdefault("source", "fichier importé")
         return self._ecrire(nom, data)
 
@@ -116,6 +116,9 @@ class Bibliotheque:
         if not os.path.exists(p):
             raise ValueError(f"Modèle inconnu : {nom}")
         data = torch.load(p, map_location="cpu", weights_only=True)
+        raison = reseau.incompatibilite(data)
+        if raison:
+            raise ValueError(raison)
         carte_modele = data.get("carte_evaluation")
         carte = carte or carte_modele or "auto"
         cache_dir = os.path.join(self.dossier, ".apercus")

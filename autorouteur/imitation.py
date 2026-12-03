@@ -83,7 +83,7 @@ class Imitateur:
     def sauver(self):
         tmp = self.chemin("imitation.pt.tmp")
         torch.save({"genes": self.genes.detach().cpu(), "opt": self.opt.state_dict(), "nb_poids": reseau.nb_poids(),
-                    "vision": sim.VISION, "config": asdict(self.cfg)}, tmp)
+                    "vision": sim.VISION, "format_actions": sim.FORMAT_ACTIONS, "config": asdict(self.cfg)}, tmp)
         os.replace(tmp, self.chemin("imitation.pt"))
         with open(self.chemin("etat.json"), "w", encoding="utf-8") as f:
             json.dump(asdict(self.etat), f, indent=1)
@@ -93,6 +93,8 @@ class Imitateur:
         if not os.path.exists(p):
             return False
         data = torch.load(p, map_location=self.device)
+        if data.get("format_actions", 1) != sim.FORMAT_ACTIONS:
+            raise SystemExit(f"Impossible de reprendre cet essai : {sim.ANCIEN_FORMAT}")
         if data.get("nb_poids") != reseau.nb_poids() or data.get("vision") != sim.VISION:
             print("  ! la sauvegarde ne correspond pas au réseau actuel : nouveau départ")
             return False

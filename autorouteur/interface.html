@@ -130,7 +130,7 @@ async function rafraichir() {
       <input type="checkbox" ${coches.has(e.nom) ? "checked" : ""} ${e.en_attente ? "disabled" : ""} title="Comparer">
       <span class="nom"><span class="point ${etat}"></span>${esc(e.nom)}</span>
       <span class="badge">${NOMS_MODES[e.mode] || esc(e.mode)}</span>
-      <span class="detail">meilleure note ${fr(e.meilleure)} · ${sous}</span></div>`;
+      <span class="detail">${e.ancien_format ? "ancien format · " : ""}meilleure note ${fr(e.meilleure)} · ${sous}</span></div>`;
   }).join("");
   liste.querySelectorAll(".essai").forEach(el => {
     const nom = el.dataset.nom;
@@ -205,12 +205,12 @@ async function montrerFormulaire(opts = {}) {
   vue = {type: "formulaire"}; rafraichir();
   const G = INFOS.defauts.genetique, I = INFOS.defauts.imitation;
   const n = new Date(), nom = `essai-${n.getFullYear()}${String(n.getMonth() + 1).padStart(2, "0")}${String(n.getDate()).padStart(2, "0")}-${String(n.getHours()).padStart(2, "0")}${String(n.getMinutes()).padStart(2, "0")}`;
-  const avecModele = ESSAIS.filter(e => e.modele);
+  const avecModele = ESSAIS.filter(e => e.modele && !e.ancien_format);
   let biblio = []; try { biblio = await api("/api/bibliotheque"); } catch (_) {}
   if (vue.type !== "formulaire") return;
   const optionsDepart = `<option value="">non, partir de zéro (réseau au hasard)</option>`
     + (avecModele.length ? `<optgroup label="Meilleur modèle d'un essai">${avecModele.map(e => `<option value="essai:${esc(e.nom)}">${esc(e.nom)} (note ${fr(e.meilleure)}, ${esc(e.config?.vision || "?")})</option>`).join("")}</optgroup>` : "")
-    + (biblio.length ? `<optgroup label="Bibliothèque">${biblio.map(b => `<option value="biblio:${esc(b.nom)}">${esc(b.nom)} (note ${fr(b.note)}, ${esc(b.vision)})</option>`).join("")}</optgroup>` : "");
+    + (biblio.some(b => b.compatible) ? `<optgroup label="Bibliothèque">${biblio.filter(b => b.compatible).map(b => `<option value="biblio:${esc(b.nom)}">${esc(b.nom)} (note ${fr(b.note)}, ${esc(b.vision)})</option>`).join("")}</optgroup>` : "");
   $("#contenu").innerHTML = `
   <div class="bloc"><h2>Nouvel essai</h2>
     <div class="ligne"><label>Nom de l'essai<input id="f_nom" value="${nom}" size="30"></label></div>
@@ -369,10 +369,15 @@ async function majEssai() {
 }
 function majActionsEssai(e) {
   // ne redessine que si l'état change (sinon on perdrait la saisie en cours toutes les 4 s)
-  const cle = `${e.nom}|${e.en_cours}|${e.modele}|${e.iteration}`;
+  const cle = `${e.nom}|${e.en_cours}|${e.modele}|${e.iteration}|${e.ancien_format}`;
   if ($("#e_reprise").dataset.cle === cle) return;
   $("#e_reprise").dataset.cle = cle;
   const nomJs = esc(JSON.stringify(e.nom));
+  if (e.ancien_format) {
+    $("#e_reprise").innerHTML = `<span class="avert">Essai de l'ancien format (pas fixes de 0,25 mm) : il ne marche plus avec les nouveaux pas de segment (0,05 / 0,1 / 0,5 / 2 mm). On ne peut ni le reprendre, ni afficher ses pistes, ni partir de son modèle. Lancez un nouvel essai.</span>`;
+    $("#e_modeles").innerHTML = "";
+    return;
+  }
   $("#e_reprise").innerHTML = e.en_cours ? '<span class="aide">Essai en cours : arrêtez-le avant de le reprendre.</span>' : `
     <label>Durée (minutes)<input type="number" id="r_duree" value="60" min="1"></label>
     <label>ou jusqu'à (HH:MM)<input id="r_jusqua" placeholder="06:00" size="6"></label>
@@ -522,15 +527,15 @@ async function montrerVisualiseur(choix) {
   try { [MODELES, BIBLIO] = await Promise.all([api("/api/modeles"), api("/api/bibliotheque")]); }
   catch (e) { $("#contenu").innerHTML = `<p class="erreur">${esc(e.message)}</p>`; return; }
   if (vue.type !== "visualiseur") return;
-  const tri = MODELES.slice().sort((a, b) => (b.meilleure ?? -1) - (a.meilleure ?? -1));
+  const tri = MODELES.slice().sort((a, b) => (a.ancien_format - b.ancien_format) || (b.meilleure ?? -1) - (a.meilleure ?? -1));
   const dlB = n => `<a href="/api/telecharger?biblio=${encodeURIComponent(n)}" download><button>Télécharger</button></a>`;
   $("#contenu").innerHTML = `
   <div class="bloc"><h2>Visualiser les modèles</h2>
     <div class="aide">Choisissez un modèle : l'IA route les pistes de la carte choisie, et vous comparez avec les vôtres, piste par piste, avec la note de chacune. Les essais sont classés du mieux noté au moins bien noté.</div>
     ${tri.length || BIBLIO.length ? `<div class="ligne">
       <label>Modèle de<select id="v_essai">
-        ${tri.length ? `<optgroup label="Essais">${tri.map(m => `<option value="${esc(m.nom)}">${esc(m.nom)} · ${NOMS_MODES[m.mode] || esc(m.mode)} · ${esc(m.vision || "?")} · note ${fr(m.meilleure)}${m.en_cours ? " · en cours" : ""}</option>`).join("")}</optgroup>` : ""}
-        ${BIBLIO.length ? `<optgroup label="Bibliothèque">${BIBLIO.map(b => `<option value="biblio:${esc(b.nom)}">${esc(b.nom)} · ${esc(b.vision)} · note ${fr(b.note)}</option>`).join("")}</optgroup>` : ""}
+        ${tri.length ? `<optgroup label="Essais">${tri.map(m => `<option value="${esc(m.nom)}"${m.ancien_format ? " disabled" : ""}>${esc(m.nom)} · ${NOMS_MODES[m.mode] || esc(m.mode)} · ${esc(m.vision || "?")} · note ${fr(m.meilleure)}${m.en_cours ? " · en cours" : ""}${m.ancien_format ? " · ancien format, incompatible" : ""}</option>`).join("")}</optgroup>` : ""}
+        ${BIBLIO.length ? `<optgroup label="Bibliothèque">${BIBLIO.map(b => `<option value="biblio:${esc(b.nom)}"${b.compatible ? "" : " disabled"}>${esc(b.nom)} · ${esc(b.vision)} · note ${fr(b.note)}${b.compatible ? "" : " · incompatible"}</option>`).join("")}</optgroup>` : ""}
       </select></label>
       <label id="l_modele">Modèle<select id="v_modele"></select></label>
       <label>Carte<select id="v_carte"></select></label>
@@ -542,8 +547,8 @@ async function montrerVisualiseur(choix) {
     <div class="aide">Les modèles mis de côté (dossier « bibliotheque » du projet). Pour en ajouter un depuis un essai : page de l'essai, « Mettre le meilleur modèle dans la bibliothèque ». Un modèle de la bibliothèque peut servir de point de départ à un nouvel essai.</div>
     ${BIBLIO.length ? `<table><tr><th>nom</th><th>vision</th><th>note</th><th>carte d'évaluation</th><th>origine</th><th></th></tr>${BIBLIO.map(b => `<tr>
       <td>${esc(b.nom)}</td><td>${esc(b.vision)}</td><td>${fr(b.note)}</td><td>${esc(b.carte_evaluation || "?")}</td><td style="color:var(--doux)">${esc(b.source || "")}</td>
-      <td style="white-space:nowrap"><button onclick="montrerVisualiseur(${esc(JSON.stringify("biblio:" + b.nom))})">Afficher</button> ${dlB(b.nom)}
-        <button onclick="montrerFormulaire({depart: ${esc(JSON.stringify("biblio:" + b.nom))}, mode: 'genetique'})">Nouvel essai depuis</button></td></tr>`).join("")}</table>`
+      <td style="white-space:nowrap">${b.compatible ? `<button onclick="montrerVisualiseur(${esc(JSON.stringify("biblio:" + b.nom))})">Afficher</button> ${dlB(b.nom)}
+        <button onclick="montrerFormulaire({depart: ${esc(JSON.stringify("biblio:" + b.nom))}, mode: 'genetique'})">Nouvel essai depuis</button>` : `<span class="avert" title="${esc(b.raison || "")}">ancien format, incompatible</span> ${dlB(b.nom)}`}</td></tr>`).join("")}</table>`
       : '<p class="aide">La bibliothèque est vide.</p>'}
     <h3>Importer un modèle (.pt)</h3>
     <div class="ligne"><label>Fichier<input type="file" id="i_fichier" accept=".pt"></label>

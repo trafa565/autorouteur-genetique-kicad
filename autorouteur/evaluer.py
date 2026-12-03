@@ -101,6 +101,8 @@ def modele_actuel(dossier):
     if os.path.exists(dest) and os.path.getmtime(dest) >= os.path.getmtime(src):
         return dest
     data = torch.load(src, map_location="cpu")
+    if data.get("format_actions", 1) != sim.FORMAT_ACTIONS:
+        raise ValueError(f"Cet essai est un {sim.ANCIEN_FORMAT}")
     genes = data["pop"][0] if "pop" in data else data["genes"]
     sim.set_vision(data.get("vision", "3vues"))
     etat = {}
@@ -120,7 +122,14 @@ def modele_actuel(dossier):
 def modeles_essai(dossier):
     """Modèles visibles d'un essai : {"meilleur": chemin ou None, "actuel": True/False}."""
     m = chemin_modele(dossier)
-    return {"meilleur": os.path.exists(m), "actuel": sauvegarde_en_cours(dossier) is not None}
+    return {"meilleur": os.path.exists(m), "actuel": sauvegarde_en_cours(dossier) is not None,
+            "compatible": essai_compatible(dossier)}
+
+
+def essai_compatible(dossier):
+    """Faux pour un essai créé avec l'ancien format d'actions (pas fixes de 0,25 mm)."""
+    from .commun import format_essai
+    return format_essai(dossier) in (None, sim.FORMAT_ACTIONS)
 
 
 def comparer_essai(dossier, dossier_donnees="donnees", device=None, modele="auto", carte=None):
@@ -129,6 +138,8 @@ def comparer_essai(dossier, dossier_donnees="donnees", device=None, modele="auto
     modele : « meilleur » (meilleur_modele.pt), « actuel » (dernier réseau, voir modele_actuel)
     ou « auto » (le meilleur s'il existe, sinon l'actuel). carte : carte à afficher (par défaut
     la carte d'évaluation de l'essai, jamais vue à l'entraînement)."""
+    if not essai_compatible(dossier):
+        raise ValueError(f"Cet essai est un {sim.ANCIEN_FORMAT}")
     if modele == "auto":
         modele = "meilleur" if os.path.exists(chemin_modele(dossier)) else "actuel"
     if modele == "meilleur":
@@ -195,7 +206,11 @@ def main(argv=None):
         if not os.path.exists(m):
             print(f"{e:40s} (pas encore de meilleur_modele.pt)")
             continue
-        r = comparer(m, args.donnees, args.carte_evaluation, device=args.appareil)
+        try:
+            r = comparer(m, args.donnees, args.carte_evaluation, device=args.appareil)
+        except ValueError as err:
+            print(f"{e:40s} {err}")
+            continue
         instinct = r["instinct"]
         print(f"{e:40s} {str(r['infos'].get('mode', '?')):10s} {r['vision']:10s} {r['note']:6.1f} {r['arrivee_pct']:8.1f}%")
     if instinct is not None:
