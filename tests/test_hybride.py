@@ -82,7 +82,19 @@ def test_imitation_apprend(tmp_path):
         imi.passe(pbs, apprendre=True)
     apres, _ = imi.passe(pbs, apprendre=False)
     assert apres < avant
-    imi.entrainer(time.time() + 3, lambda *_: None)
+    # 2 lots exactement, quelle que soit la vitesse du PC : le fichier ARRETER est déposé après le 2e
+    imi.cfg.evaluation_tous_les = 1
+
+    lots = []
+
+    def journal(m):
+        if isinstance(m, dict) and m.get("type") == "imitation":
+            lots.append(m)
+            if len(lots) == 2:
+                (tmp_path / "imi" / "ARRETER").touch()
+
+    imi.entrainer(time.time() + 600, journal)
+    assert len(lots) == 2 and all("validation" in m for m in lots)
     assert (tmp_path / "imi" / "meilleur_modele.pt").exists()
     # reprise
     imi2 = imitation.Imitateur(d, str(tmp_path / "imi"), cfg, "cpu")
@@ -97,7 +109,7 @@ def test_affinage_part_du_modele_d_imitation(tmp_path):
     ent = genetique.Entraineur(d, str(tmp_path / "hyb"), cfg, "cpu")
     assert torch.equal(ent.pop[0], g) and not torch.equal(ent.pop[1], g)
     journal = []
-    ent.entrainer(time.time() + 2, journal.append)
+    ent.entrainer(time.time() + 2, journal.append)   # le réseau de départ est évalué avant la 1re génération
     assert any(isinstance(m, dict) and m.get("type") == "depart" for m in journal)
     assert (tmp_path / "hyb" / "meilleur_modele.pt").exists()
 
