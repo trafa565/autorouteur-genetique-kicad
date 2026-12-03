@@ -1,0 +1,17 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "fr.autorouteur.ia",
+  "name": "Autorouteur IA",
+  "description": "Propose en gris la piste à router avec un modèle entraîné par l'autorouteur génétique.",
+  "runtime": {"type": "python", "min_version": "3.10"},
+  "actions": [{
+    "identifier": "ouvrir",
+    "name": "Autorouteur IA",
+    "description": "Ouvre la fenêtre de l'autorouteur : sélectionnez une pastille ou le bout de votre piste pour voir la proposition.",
+    "show-button": true,
+    "scopes": ["pcb"],
+    "entrypoint": "main.py",
+    "icons-light": ["icons/ia-24.png", "icons/ia-48.png"],
+    "icons-dark": ["icons/ia-24.png", "icons/ia-48.png"]
+  }]
+}

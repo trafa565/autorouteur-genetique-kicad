@@ -16,3 +16,5 @@ essais/
 *.pro
 cartes/
 bibliotheque/
+kicad_ia.log
+kicad_plugin/fr.autorouteur.ia/config.json

@@ -12,7 +12,7 @@ entraîné par **algorithme génétique**, pour proposer en grisé dans KiCad la
 | 2 | Réseau de neurones et entraînement génétique sur GPU | ✅ fait |
 | 2 bis | Mode hybride (imitation puis génétique) et interface web des essais | ✅ fait |
 | 3 | Entraînement automatique la nuit (21h → 6h) et rapport à 7h | à venir |
-| 4 | Intégration dans KiCad : piste proposée en grisé en moins de 500 ms | à venir |
+| 4 | Intégration dans KiCad : piste proposée en grisé (bouton « Autorouteur IA ») | fait, à affiner |
 
 ## Comment ça marche (étape 1)
 
@@ -140,6 +140,37 @@ Chaque essai est un dossier de `essais\`. En mode hybride, l'interface crée `es
 puis `essais\<nom>` et enchaîne les deux. Gardez-la ouverte jusqu'au début de l'affinage. Les essais
 lancés en ligne de commande dans `essais\` apparaissent aussi.
 
+## Essayer un modèle dans KiCad 10 (bouton « Autorouteur IA »)
+
+**Installation (une seule fois)**, depuis le dossier du projet, dans PowerShell :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File kicad_plugin\installer_plugin.ps1
+```
+
+Le script copie le plugin dans `Documents\KiCad\10.0\plugins\fr.autorouteur.ia`. Il y écrit aussi
+l'emplacement du projet et installe `kicad-python` dans `.venv`. L'API de KiCad doit être activée
+(Préférences > Plugins > « Activer le serveur d'API »). Relancez ensuite l'éditeur de PCB : un
+bouton **Autorouteur IA** apparaît dans la barre d'outils. S'il n'y est pas, ouvrez Préférences >
+Plugins, puis rechargez les plugins.
+
+**Utilisation**
+1. Cliquez sur le bouton : une petite fenêtre s'ouvre, toujours au premier plan.
+2. Elle propose par défaut le meilleur modèle trouvé (essais et bibliothèque), mais vous pouvez en
+   choisir un autre ou ouvrir un fichier .pt.
+3. Sélectionnez une pastille, ou le dernier morceau de la piste que vous êtes en train de tracer.
+   L'IA dessine en gris (calque Dwgs.User) la suite de la piste jusqu'à la pastille la plus proche
+   de la même équipotentielle qui n'y est pas encore reliée. Elle trace avec l'épaisseur de votre
+   piste, ou celle de la classe d'équipotentielle pour une pastille.
+4. **Accepter** transforme la proposition en vraies pistes et vias (Ctrl+Z pour annuler).
+   **Effacer** la retire.
+
+Le calcul se fait sur le processeur par défaut (0,2 à 3 s par piste). La case « Carte graphique » est
+plus rapide, mais à éviter pendant un entraînement. En cas de problème, voir `kicad_ia.log` dans le
+dossier du projet.
+
+Pour essayer un modèle sans KiCad, sur un fichier de carte :
+`python -m autorouteur.proposition cartes\MaCarte.kicad_pcb essais\mon-essai\meilleur_modele.pt R12 1`
 ## Lancer en ligne de commande
 
 Mode génétique :

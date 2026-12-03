@@ -376,6 +376,9 @@ def from_tree(root, name="carte"):
         xs = [v for s in board.edges for v in (s[0], s[2])]
         ys = [v for s in board.edges for v in (s[1], s[3])]
         board.outline = (min(xs), min(ys), max(xs), max(ys))
+    # KiCad 10 n'a plus de numéros d'équipotentielle : on garde ceux attribués à la lecture
+    for nom, num in name_to_num.items():
+        board.nets.setdefault(num, nom)
     return board
 
 
