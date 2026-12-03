@@ -71,6 +71,8 @@ class Pont:
         # Tous les dessins de proposition déjà créés : un Ctrl+Z dans KiCad peut en faire
         # réapparaître un (même identifiant) ; on les retire alors (voir nettoyer)
         self.tous_fantomes = set(lire_fantomes())
+        self._dessines = 0          # points déjà dessinés en direct
+        self._couche = None
 
     def texte(self):
         return self.board.get_as_string()
@@ -116,6 +118,7 @@ class Pont:
             except Exception as e:  # noqa: BLE001 : déjà supprimés à la main
                 log("effacer :", e)
         self.fantomes = []
+        self._dessines = 0
 
     def pistes(self):
         """{identifiant: piste} des pistes droites de la carte (les arcs ne servent pas de départ)."""
@@ -131,11 +134,7 @@ class Pont:
         if revenus:
             self.board.remove_items(revenus)
 
-    def dessiner(self, chemin, largeur, via_mm, calque="Eco2.User"):
-        """Proposition sur un calque de dessin (couleur selon le thème) : segments à l'épaisseur
-        de la piste, cercles aux vias. Le calque est rendu visible s'il ne l'était pas."""
-        from kipy.board_types import BoardCircle, BoardSegment
-        from kipy.geometry import Vector2
+    def _calque_visible(self, calque):
         from kipy.util.board_layer import layer_from_canonical_name
         couche = layer_from_canonical_name(calque)
         try:
@@ -144,7 +143,34 @@ class Pont:
                 self.board.set_visible_layers(visibles + [couche])
         except Exception as e:  # noqa: BLE001
             log("calque visible :", e)
+        return couche
+
+    def _ajouter(self, items):
+        if items:
+            crees = list(self.board.create_items(items))
+            self.fantomes += crees
+            self.tous_fantomes.update(it.id.value for it in crees)
+            ecrire_fantomes(self.tous_fantomes)
+
+    def prolonger(self, points, largeur, via_mm, calque="Eco2.User"):
+        """Affichage en direct : ne dessine que les morceaux nouveaux depuis le dernier appel."""
+        if self._dessines == 0:
+            self.effacer()
+            self._couche = self._calque_visible(calque)
+        debut = max(0, self._dessines - 1)
+        self._ajouter(self._formes(points[debut:], largeur, via_mm, self._couche))
+        self._dessines = len(points)
+
+    def dessiner(self, chemin, largeur, via_mm, calque="Eco2.User"):
+        """Proposition sur un calque de dessin (couleur selon le thème) : segments à l'épaisseur
+        de la piste, cercles aux vias. Le calque est rendu visible s'il ne l'était pas."""
+        couche = self._calque_visible(calque)
         self.effacer()
+        self._ajouter(self._formes(chemin, largeur, via_mm, couche))
+
+    def _formes(self, chemin, largeur, via_mm, couche):
+        from kipy.board_types import BoardCircle, BoardSegment
+        from kipy.geometry import Vector2
         items = []
         for a, b in zip(chemin, chemin[1:]):
             if a[2] != b[2]:
@@ -163,10 +189,7 @@ class Pont:
             s.end = Vector2.from_xy(round(b[0] * NM), round(b[1] * NM))
             s.attributes.stroke.width = round(largeur * NM)
             items.append(s)
-        if items:
-            self.fantomes = list(self.board.create_items(items))
-            self.tous_fantomes.update(it.id.value for it in self.fantomes)
-            ecrire_fantomes(self.tous_fantomes)
+        return items
 
     def accepter(self, chemin, largeur, net_nom, via_mm, percage_mm):
         """Remplace la proposition grise par de vraies pistes et vias (une seule annulation)."""
@@ -346,16 +369,19 @@ class Fenetre:
         self.v_auto = tk.BooleanVar(value=R["auto_selection"])
         ttk.Checkbutton(f, text="Proposer à chaque sélection (pastille ou bout de piste)", variable=self.v_auto,
                         command=self.sauver_reglages).grid(row=3, column=0, columnspan=4, sticky="w")
+        self.v_direct = tk.BooleanVar(value=R.get("direct", True))
+        ttk.Checkbutton(f, text="Dessiner la proposition en direct, pendant qu'elle se construit", variable=self.v_direct,
+                        command=self.sauver_reglages).grid(row=5, column=0, columnspan=4, sticky="w")
         self.v_gpu = tk.BooleanVar(value=R["gpu"])
         ttk.Checkbutton(f, text="Carte graphique (plus lente pour une seule piste : à laisser décochée)", variable=self.v_gpu,
                         command=lambda: (self.sauver_reglages(), self.charger_modele())).grid(row=4, column=0, columnspan=4, sticky="w")
         b = ttk.Frame(f)
-        b.grid(row=5, column=0, columnspan=4, pady=6, sticky="we")
+        b.grid(row=6, column=0, columnspan=4, pady=6, sticky="we")
         ttk.Button(b, text="Proposer", command=self.proposer).pack(side="left")
         ttk.Button(b, text="Accepter", command=self.accepter).pack(side="left", padx=4)
         ttk.Button(b, text="Effacer", command=self.effacer).pack(side="left")
         self.v_etat = tk.StringVar(value="")
-        ttk.Label(f, textvariable=self.v_etat, wraplength=440, justify="left").grid(row=6, column=0, columnspan=4, sticky="w")
+        ttk.Label(f, textvariable=self.v_etat, wraplength=440, justify="left").grid(row=8, column=0, columnspan=4, sticky="w")
         racine.protocol("WM_DELETE_WINDOW", self.fermer)
 
         # La touche n'accepte qu'une proposition complète (arrivée sur la pastille)
@@ -397,7 +423,7 @@ class Fenetre:
     def sauver_reglages(self):
         self.appliquer_touche()
         d = {"calque": self.calque(), "touche": self.v_touche.get(), "auto_selection": self.v_auto.get(),
-             "auto_trace": self.v_trace.get(), "gpu": self.v_gpu.get()}
+             "auto_trace": self.v_trace.get(), "gpu": self.v_gpu.get(), "direct": self.v_direct.get()}
         try:
             with open(REGLAGES, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=1)
@@ -526,7 +552,7 @@ class Fenetre:
         if not self.proposeur:
             self.etat("Choisissez d'abord un modèle.")
             return
-        pont, prop, calque = self.pont, self.proposeur, self.calque()
+        pont, prop, calque, direct = self.pont, self.proposeur, self.calque(), self.v_direct.get()
         self.resultat = None        # l'ancienne proposition n'est plus valable
         self.etat("Calcul de la proposition...")
 
@@ -579,7 +605,17 @@ class Fenetre:
                         couche = couches[0]
                 largeur = regles.get("largeur") or P.largeur_par_defaut(board, net)
             via = (regles.get("via") or 0.6, regles.get("percage") or 0.3)
-            r = prop.proposer(board, {"x": x, "y": y, "couche": couche, "net": net}, largeur=largeur, via=via)
+            largeur = largeur or P.largeur_par_defaut(board, net)
+            pont._dessines = 0
+
+            def en_direct(points):
+                # La piste se dessine dans KiCad au fur et à mesure qu'elle est construite
+                try:
+                    pont.prolonger(points, largeur, via[0], calque)
+                except Exception as e:  # noqa: BLE001 : KiCad occupé un instant, on continue
+                    log("en direct :", e)
+            r = prop.proposer(board, {"x": x, "y": y, "couche": couche, "net": net}, largeur=largeur, via=via,
+                              progres=en_direct if direct else None)
             if "erreur" in r:
                 return r["erreur"]
             t1 = time.perf_counter()

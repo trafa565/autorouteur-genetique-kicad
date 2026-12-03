@@ -43,10 +43,12 @@ class Proposeur:
         return b
 
     # ------------------------------------------------------------------ proposition
-    def proposer(self, board, depart, largeur=None, via=None, cible=None):
+    def proposer(self, board, depart, largeur=None, via=None, cible=None, progres=None, intervalle=0.15):
         """depart : {"x", "y", "couche", "net"} (mm, nom de couche, numéro d'équipotentielle
         de `board`). cible : (x, y, couche) ou None pour la pastille la plus proche de la même
         équipotentielle qui n'est pas encore reliée au départ.
+        progres(points) : appelé pendant le calcul, au plus toutes les `intervalle` secondes, avec
+        le tracé construit jusque-là [[x, y, couche], ...] (affichage en direct).
         Renvoie {"chemin": [[x, y, couche], ...], "arrive", "cible", "largeur", "duree_ms"}
         ou {"erreur": "..."}."""
         t0 = time.perf_counter()
@@ -77,8 +79,22 @@ class Proposeur:
         lot = sim.Lot([pb], self.device)
         # Comme à l'entraînement : un réseau qui tourne en rond ne fait pas attendre
         lot.max_steps = int(min(300, 2 * diag / sim.PAS + 40))
+        rappel = None
+        if progres is not None:
+            inv = {sim.emplacement(l, board.copper_layers): l for l in board.copper_layers}
+            points = [[depart["x"], depart["y"], depart["couche"]]]
+            dernier = [time.perf_counter()]
+
+            def rappel(st):
+                x, y = st["pos"][0, 0].tolist()
+                q = [x, y, inv.get(int(st["slot"][0, 0]), depart["couche"])]
+                if q != points[-1] and not bool(st["crashed"][0, 0]):
+                    points.append(q)
+                if time.perf_counter() - dernier[0] >= intervalle:
+                    progres(list(points))
+                    dernier[0] = time.perf_counter()
         with torch.inference_mode():
-            st, trace = sim.rollout(lot, reseau.politique(self.genes), 1)
+            st, trace = sim.rollout(lot, reseau.politique(self.genes), 1, rappel)
         chemin = sim.trace_vers_chemin(lot, trace, 0, 0, board.copper_layers)
         return {"chemin": chemin, "arrive": bool(st["arrived"][0, 0]), "cible": list(cible), "largeur": largeur,
                 "duree_ms": round(1000 * (time.perf_counter() - t0))}

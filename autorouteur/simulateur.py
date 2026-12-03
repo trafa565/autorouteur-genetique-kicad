@@ -1054,11 +1054,12 @@ class Lot:
         st["alive"] &= ~arrive_now
 
 
-def rollout(lot, policy, P):
+def rollout(lot, policy, P, rappel=None):
     """Fait router tous les exercices du lot par les P réseaux.
 
     `policy(vues, scal, masque, p0, p1)` renvoie les actions (E, p1 - p0) des individus p0 à p1.
     Renvoie l'état final et la trace (positions et couches à chaque pas).
+    `rappel(st)`, s'il est donné, est appelé après chaque pas (affichage en direct dans KiCad).
     """
     st = lot.initial(P)
     bloc = lot.taille_bloc(P)
@@ -1081,6 +1082,8 @@ def rollout(lot, policy, P):
         traces_pos.append(st["pos"].clone())
         traces_slot.append(st["slot"].clone())
         traces_alive.append(was_alive & ~st["crashed"])
+        if rappel is not None:
+            rappel(st)
     trace = {
         "pos": torch.stack(traces_pos, 2),       # (E, P, T, 2)
         "slot": torch.stack(traces_slot, 2),     # (E, P, T)
