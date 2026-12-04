@@ -120,8 +120,12 @@ plusieurs pas dans la même direction, fusionnés à l'affichage.
 
 ## L'interface web (le plus simple)
 
+Double-cliquez sur **lancer_interface.bat** dans le dossier du projet (ou sur son raccourci). Il se place
+dans le dossier du projet et utilise le Python de `.venv`. En ligne de commande, il faut être **dans le
+dossier du projet** (sinon : « No module named 'autorouteur' ») :
+
 ```powershell
-python -m autorouteur.interface
+.\.venv\Scripts\python -m autorouteur.interface
 ```
 
 Le navigateur s'ouvre sur http://127.0.0.1:8765 (tout reste sur votre PC). Elle permet de :
