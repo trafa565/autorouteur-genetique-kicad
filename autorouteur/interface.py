@@ -215,9 +215,13 @@ def construire_etapes(p, essais, donnees, biblio=None):
 
     gen = []
     for cle, opt, typ in (("population", "--population", int), ("exercices", "--exercices", int),
-                          ("mutation", "--mutation", float), ("elite", "--elite", float), ("parents", "--parents", float)):
+                          ("mutation", "--mutation", float), ("elite", "--elite", float), ("parents", "--parents", float),
+                          ("passages", "--passages", int), ("cible", "--cible", float), ("variation", "--variation", float),
+                          ("variations", "--variations", int)):
         if _f(p.get(cle), typ) is not None:
             gen += [opt, str(_f(p[cle], typ))]
+    if p.get("selection") in ("croisement", "evolution"):
+        gen += ["--selection", p["selection"]]
     imi = []
     for cle, opt, typ in (("exercices_imitation", "--exercices", int), ("taux", "--taux", float),
                           ("dagger", "--dagger", float)):
@@ -262,13 +266,23 @@ def etapes_reprise(dossier, p, donnees):
     if p.get("appareil") in ("cuda", "cpu"):
         argv += ["--appareil", p["appareil"]]
     if mode == "imitation":
-        for opt, cle in (("--exercices", "exercices_par_lot"), ("--taux", "taux_apprentissage"), ("--dagger", "dagger_max")):
+        for opt, cle in (("--exercices", "exercices_par_lot"), ("--taux", "taux_apprentissage"), ("--dagger", "dagger_max"),
+                         ("--poids-via", "poids_via")):
             if c.get(cle) is not None:
                 argv += [opt, str(c[cle])]
+        # Un essai créé avant ces options les reprend dans leur ancien comportement
+        if c.get("cibles_douces") is False or "cibles_douces" not in c:
+            argv.append("--sans-cibles-douces")
+        if c.get("dagger_mode", "fixe") == "fixe":
+            argv.append("--dagger-fixe")
+        if c.get("decroissance", "aucune") == "aucune":
+            argv.append("--sans-decroissance")
         return [(dossier, ["-m", "autorouteur.imiter"] + argv + fin)]
     if mode in ("genetique", "hybride"):
         for opt, cle in (("--population", "population"), ("--exercices", "exercices_par_generation"),
-                         ("--mutation", "mutation_initiale"), ("--elite", "part_elite"), ("--parents", "part_parents")):
+                         ("--mutation", "mutation_initiale"), ("--elite", "part_elite"), ("--parents", "part_parents"),
+                         ("--selection", "selection"), ("--passages", "passages"), ("--cible", "cible_pct"),
+                         ("--variation", "variation"), ("--variations", "variations")):
             if c.get(cle) is not None:
                 argv += [opt, str(c[cle])]
         if c.get("depart"):
@@ -399,6 +413,28 @@ class Application:
                              "ou du 1er lot.")
         return r
 
+    # --------------------------------------------------------------- inspection d'un modèle
+    def inspecter(self, q):
+        """Architecture et poids d'un modèle (essai ou bibliothèque), calculés sur le processeur."""
+        from . import inspection
+        chemin, nom = self.fichier_modele(q)
+        with self.verrou_apercu:
+            r = inspection.resume(chemin)
+        r["fichier"] = nom
+        return r
+
+    def inspecter_pas(self, q):
+        """Ce que le modèle voit et calcule au pas demandé d'une piste de la carte choisie."""
+        from . import inspection
+        if not hasattr(self, "_inspection"):
+            self._inspection = inspection.Pas(self.donnees)
+        carte = q.get("carte") or "EDV2"
+        if carte not in self.infos_cartes():
+            raise ValueError("carte inconnue")
+        chemin, _ = self.fichier_modele(q)
+        with self.verrou_apercu:
+            return self._inspection.calculer(chemin, carte, int(q.get("exo", 0)), int(q.get("pas", 0)))
+
     def infos_cartes(self):
         rep = os.path.join(self.donnees, "exercices")
         return sorted(f[:-len(".json.gz")] for f in os.listdir(rep) if f.endswith(".json.gz")) if os.path.isdir(rep) else []
@@ -474,6 +510,10 @@ def handler(app):
                 self._essayer(lambda: app.apercu(q.get("essai"), q.get("modele", "auto"), q.get("carte"), q.get("biblio")))
             elif u.path == "/api/modeles":
                 self._essayer(app.modeles)
+            elif u.path == "/api/inspecter":
+                self._essayer(lambda: app.inspecter(q))
+            elif u.path == "/api/inspecter_pas":
+                self._essayer(lambda: app.inspecter_pas(q))
             elif u.path == "/api/bibliotheque":
                 self._essayer(app.bibliotheque)
             elif u.path == "/api/telecharger":

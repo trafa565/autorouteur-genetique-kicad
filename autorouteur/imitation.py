@@ -17,6 +17,7 @@ servir de point de départ à l'affinage génétique (`entrainer --depart ...`).
 """
 from dataclasses import dataclass, asdict, field
 import json
+import math
 import os
 import random
 import time
@@ -30,13 +31,23 @@ from .professeur import Professeur
 
 @dataclass
 class ConfigImitation:
-    exercices_par_lot: int = 32
+    exercices_par_lot: int = 128     # 32 avant : des lots plus grands donnent des corrections plus stables
     taux_apprentissage: float = 1e-3
-    dagger_max: float = 0.5          # part maximale des pas joués par le réseau lui-même
-    dagger_debut: int = 200          # nombre de lots avant de commencer à jouer ses propres choix
+    decroissance: str = "cosinus"    # « cosinus » : le taux baisse jusqu'à taux_min à la fin de la session ; « aucune »
+    taux_min: float = 5e-5
+    taux_affinage: float = 1e-4      # taux de départ quand on part d'un modèle déjà entraîné (1e-3 l'abîme)
+    cibles_douces: bool = True       # les longueurs qui suivent aussi votre tracé ne comptent pas comme des fautes
+    poids_via: float = 4.0           # l'erreur sur un via compte ce nombre de fois (les vias sont rares)
+    dagger_mode: str = "courbe"      # « courbe » : démarre quand la précision plafonne ; « fixe » : au lot dagger_debut
+    dagger_max: float = 0.6          # part maximale des pas joués par le réseau lui-même
+    dagger_debut: int = 200          # mode fixe : lot où le réseau commence à jouer ses propres choix
+    dagger_depart: float = 0.05      # mode courbe : part au démarrage, puis montée sur dagger_rampe lots
+    dagger_rampe: int = 300
+    plateau_lots: int = 40           # mode courbe : la précision a plafonné si les plateau_lots derniers lots
+    plateau_gain: float = 1.0        # ne gagnent pas plateau_gain points sur les plateau_lots précédents
     longueur_max_mm: float = 30.0
-    evaluation_tous_les: int = 25
-    sauvegarde_tous_les: int = 25
+    evaluation_tous_les: int = 10       # lots de 128 : une évaluation toutes les ~7 minutes
+    sauvegarde_tous_les: int = 10
     carte_evaluation: str = "auto"
     augmentation: bool = True
     vision: str = "3vues"
@@ -51,6 +62,7 @@ class EtatImitation:
     reference_instinct: float = None
     temps_total_s: float = 0.0
     historique: list = field(default_factory=list)
+    debut_dagger: int = None             # mode courbe : lot où la précision a plafonné
 
 
 class Imitateur:
@@ -75,6 +87,10 @@ class Imitateur:
                 raise ValueError("Le modèle de départ n'a pas la même vision que l'essai.")
             with torch.no_grad():
                 self.genes.copy_(g0.reshape(1, -1))
+            # Un modèle déjà entraîné sait se rattraper : on garde DAgger à son maximum dès le début,
+            # sinon il réapprend sans ses propres erreurs et sa note baisse (banc du 4 décembre)
+            if self.cfg.dagger_mode == "courbe":
+                self.etat.debut_dagger = -10 ** 6
 
     # --------------------------------------------------------------- sauvegarde
     def chemin(self, nom):
@@ -108,16 +124,41 @@ class Imitateur:
     # --------------------------------------------------------------- un lot
     def part_dagger(self):
         c = self.cfg
-        if self.etat.iteration < c.dagger_debut:
-            return 0.0
-        return min(c.dagger_max, c.dagger_max * (self.etat.iteration - c.dagger_debut) / max(1, c.dagger_debut))
+        it = self.etat.iteration
+        if c.dagger_mode == "fixe":
+            if it < c.dagger_debut:
+                return 0.0
+            return min(c.dagger_max, c.dagger_max * (it - c.dagger_debut) / max(1, c.dagger_debut))
+        if self.etat.debut_dagger is None:
+            # La précision (bonnes réponses, longueurs équivalentes comprises) plafonne-t-elle ?
+            n = c.plateau_lots
+            h = [x.get("precision_equiv_pct", x.get("precision_pct")) for x in self.etat.historique
+                 if x.get("type") == "imitation"]
+            h = [v for v in h[-2 * n:] if v is not None]
+            if len(h) < 2 * n or sum(h[n:]) / n - sum(h[:n]) / n >= c.plateau_gain:
+                return 0.0
+            self.etat.debut_dagger = it
+        k = (it - self.etat.debut_dagger) / max(1, c.dagger_rampe)
+        return min(c.dagger_max, c.dagger_depart + (c.dagger_max - c.dagger_depart) * k)
+
+    def taux(self, fraction):
+        """Taux d'apprentissage pour la fraction (0 à 1) de la session déjà écoulée."""
+        c = self.cfg
+        haut = c.taux_affinage if c.depart else c.taux_apprentissage
+        if c.decroissance != "cosinus":
+            return haut
+        f = min(1.0, max(0.0, fraction))
+        bas = min(c.taux_min, haut / 20)
+        return bas + 0.5 * (haut - bas) * (1 + math.cos(math.pi * f))
 
     def passe(self, problemes, apprendre=True, beta=0.0):
-        """Déroule les exercices avec le professeur. Renvoie (perte moyenne, précision en %)."""
+        """Déroule les exercices avec le professeur. Renvoie (perte moyenne, précision exacte en %,
+        précision en % en comptant juste toute longueur qui suit aussi votre tracé)."""
+        c = self.cfg
         lot = sim.Lot(problemes, self.device)
         prof = Professeur(lot, 1)
         st = lot.initial(1)
-        total, justes, perte_totale = 0, 0, 0.0
+        total, justes, justes_eq, perte_totale, poids_total = 0, 0, 0, 0.0, 0.0
         if apprendre:
             self.opt.zero_grad()
         for _ in range(lot.max_steps):
@@ -132,11 +173,20 @@ class Imitateur:
                 logits = reseau.forward(self.genes, vues, scal).masked_fill(~masque, -1e9)
                 n = int(actif.sum())
                 if n:
-                    perte = F.cross_entropy(logits[actif], a_prof[actif], reduction="sum")
+                    if c.cibles_douces:
+                        cib = prof.cibles[actif]
+                    else:
+                        cib = F.one_hot(a_prof[actif], sim.NB_ACTIONS).float()
+                    ce = -(cib * F.log_softmax(logits[actif], -1)).sum(-1)          # entropie croisée par pas
+                    # Les vias sont rares : leur erreur compte poids_via fois
+                    w = 1 + (c.poids_via - 1) * (cib[:, sim.NB_MOUVEMENTS:].sum(-1) > 0.5).float()
                     if apprendre:
-                        perte.backward()
-                    perte_totale += float(perte.detach())
-                    justes += int((logits.argmax(-1)[actif] == a_prof[actif]).sum())
+                        (ce * w).sum().backward()
+                    perte_totale += float(ce.detach().sum())
+                    poids_total += float(w.sum())
+                    choix = logits.argmax(-1)[actif]
+                    justes += int((choix == a_prof[actif]).sum())
+                    justes_eq += int((prof.cibles[actif].gather(-1, choix[:, None])[:, 0] > 0).sum())
                     total += n
             # Action jouée : celle du professeur, ou (DAgger) celle du réseau
             choix_reseau = logits.detach().argmax(-1)
@@ -144,24 +194,28 @@ class Imitateur:
             action = torch.where(jouer_reseau | (a_prof < 0), choix_reseau, a_prof)
             lot.step(st, action)
         if apprendre and total:
-            self.genes.grad /= total
+            self.genes.grad /= poids_total
             torch.nn.utils.clip_grad_norm_([self.genes], 1.0)
             self.opt.step()
-        return (perte_totale / total if total else None), (100.0 * justes / total if total else None)
+        if not total:
+            return None, None, None
+        return perte_totale / total, 100.0 * justes / total, 100.0 * justes_eq / total
 
     # --------------------------------------------------------------- évaluation
     def evaluer(self):
         if self._eval is None:
             self._eval = self.d.problemes_evaluation()
         if not self._eval:
-            return None, None, None
+            return None, None, None, None
         note, arrivee, _ = donnees.evaluer(self.genes.detach(), self._eval, self.device)
-        precisions = []
+        pr, pq = [], []
         for k in range(0, len(self._eval), 16):
-            _, p = self.passe(self._eval[k:k + 16], apprendre=False)
+            _, p, q = self.passe(self._eval[k:k + 16], apprendre=False)
             if p is not None:
-                precisions.append(p)
-        return note, arrivee, (sum(precisions) / len(precisions) if precisions else None)
+                pr.append(p)
+                pq.append(q)
+        moy = lambda v: sum(v) / len(v) if v else None
+        return note, arrivee, moy(pr), moy(pq)
 
     # --------------------------------------------------------------- boucle
     def entrainer(self, fin_epoch, journal=print):
@@ -179,24 +233,30 @@ class Imitateur:
         arret = self.chemin("ARRETER")
         if os.path.exists(arret):
             os.remove(arret)
+        debut_session = time.time()
         while time.time() < fin_epoch and not os.path.exists(arret):
             t0 = time.time()
             batch = self.rng.sample(items, min(cfg.exercices_par_lot, len(items)))
             pbs = self.d.preparer(batch, self.rng)
             beta = self.part_dagger()
-            perte, precision = self.passe(pbs, apprendre=True, beta=beta)
+            lr = self.taux((t0 - debut_session) / max(1.0, fin_epoch - debut_session))
+            for g in self.opt.param_groups:
+                g["lr"] = lr
+            perte, precision, precision_eq = self.passe(pbs, apprendre=True, beta=beta)
             self.etat.iteration += 1
             dt = time.time() - t0
             self.etat.temps_total_s += dt
             info = {"type": "imitation", "iteration": self.etat.iteration,
                     "perte": None if perte is None else round(perte, 4),
                     "precision_pct": None if precision is None else round(precision, 1),
-                    "dagger": round(beta, 2), "duree_s": round(dt, 2)}
+                    "precision_equiv_pct": None if precision_eq is None else round(precision_eq, 1),
+                    "dagger": round(beta, 2), "taux": round(lr, 6), "duree_s": round(dt, 2)}
             if self.etat.iteration % cfg.evaluation_tous_les == 0:
-                note, arrivee, prec_eval = self.evaluer()
+                note, arrivee, prec_eval, prec_eval_eq = self.evaluer()
                 info.update(validation=None if note is None else round(note, 2),
                             arrivee_pct=None if arrivee is None else round(arrivee, 1),
-                            precision_eval_pct=None if prec_eval is None else round(prec_eval, 1))
+                            precision_eval_pct=None if prec_eval is None else round(prec_eval, 1),
+                            precision_eval_equiv_pct=None if prec_eval_eq is None else round(prec_eval_eq, 1))
                 if note is not None and note > self.etat.meilleure_evaluation:
                     self.etat.meilleure_evaluation = note
                     donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.genes, iteration=self.etat.iteration,
@@ -216,7 +276,7 @@ class Imitateur:
         if it == 0 or (it % self.cfg.evaluation_tous_les == 0
                        and os.path.exists(self.chemin("meilleur_modele.pt"))):
             return
-        note, arrivee, _ = self.evaluer()
+        note, arrivee, _, _ = self.evaluer()
         if note is None:
             return
         info = {"type": "fin", "iteration": it, "validation": round(note, 2),

@@ -20,6 +20,7 @@ from .simulateur import NB_DIRECTIONS, NB_MOUVEMENTS, PAS_REF
 FENETRE = 40      # points de votre tracé examinés devant la position connue (40 x 0,1 mm = 4 mm)
 AVANCE = 3        # repli : on vise 3 points plus loin (0,3 mm)
 TOLERANCE = 0.035  # mm : écart admis avec votre tracé (moitié de la diagonale d'une case de 0,05 mm)
+PART_MEILLEUR = 0.7  # part de la bonne réponse donnée au déplacement qui avance le plus (cibles douces)
 
 
 class Professeur:
@@ -94,4 +95,25 @@ class Professeur:
         sans_dir = ~mv_masque.any(-1) & ~via_ok
         a = torch.where(sans_dir, NB_MOUVEMENTS + masque[..., NB_MOUVEMENTS:].float().argmax(-1), a)
         aucune = ~masque.any(-1)
-        return torch.where(aucune, torch.full_like(a, -1), a)
+        a = torch.where(aucune, torch.full_like(a, -1), a)
+
+        # Bonnes réponses « douces » : quand plusieurs déplacements suivent votre tracé (2 mm et
+        # 0,5 mm dans la même direction, par exemple), ce ne sont pas des erreurs. Le plus long
+        # reçoit PART_MEILLEUR de la bonne réponse, les autres se partagent le reste selon ce
+        # qu'ils font avancer. Ailleurs (via, repli, aucun autre choix), une seule bonne réponse.
+        cibles = torch.zeros(masque.shape, device=dev)
+        cibles.scatter_(-1, a.clamp(min=0)[..., None], 1.0)
+        doux = bon.any(-1) & ~via_ok & ~sans_dir & ~aucune
+        autres_bons = bon.clone()
+        autres_bons.scatter_(-1, suivi[..., None], False)
+        gain = ((av_mv - av_0[..., :1]).clamp(min=0) * autres_bons).float()
+        total = gain.sum(-1, keepdim=True)
+        a_partager = doux & (total[..., 0] > 0)
+        part = torch.where(a_partager, torch.full_like(total[..., 0], PART_MEILLEUR), torch.ones_like(total[..., 0]))
+        mv = torch.zeros_like(gain)
+        mv.scatter_(-1, suivi[..., None], part[..., None])
+        mv += (1 - part[..., None]) * gain / total.clamp_min(1e-9)
+        cibles[..., :NB_MOUVEMENTS] = torch.where(doux[..., None], mv, cibles[..., :NB_MOUVEMENTS])
+        cibles[aucune] = 0
+        self.cibles = cibles                    # (E, P, NB_ACTIONS), somme 1 (0 si aucune action)
+        return a

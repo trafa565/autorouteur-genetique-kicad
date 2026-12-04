@@ -30,6 +30,13 @@ def parser():
     ap.add_argument("--sans-augmentation", action="store_true", help="pas de rotations ni de miroirs")
     ap.add_argument("--depart", help="modèle de départ (mode hybride), ex. essais\\imitation\\meilleur_modele.pt")
     ap.add_argument("--appareil", help="cuda ou cpu (par défaut : cuda si disponible)")
+    ap.add_argument("--selection", choices=["croisement", "evolution"],
+                    help="croisement (défaut) ou evolution : variations autour d'un modèle central, moyenne des gagnantes")
+    ap.add_argument("--passages", type=int, help="évolution : N, générations sur le même lot d'exercices (défaut 1)")
+    ap.add_argument("--cible", type=float, help="évolution : %%target, note à dépasser pour garder une variation "
+                                                 "(défaut : la note du modèle central sur le lot)")
+    ap.add_argument("--variation", type=float, help="évolution : taille des variations (défaut 0,01)")
+    ap.add_argument("--variations", type=int, help="évolution : nombre de variations créées par tour (défaut 126)")
     ap.add_argument("--demi-precision", action="store_true",
                     help="convolutions en float16 sur GPU : environ 25 %% plus rapide en vision 3vues_xl, "
                          "sans gain en 3vues ; décisions très légèrement différentes")
@@ -42,7 +49,9 @@ def main(argv=None):
     for attr, val in (("population", args.population), ("exercices_par_generation", args.exercices),
                       ("mutation_initiale", args.mutation), ("part_elite", args.elite),
                       ("part_parents", args.parents), ("longueur_max_mm", args.longueur_max),
-                      ("vision", args.vision), ("depart", args.depart)):
+                      ("vision", args.vision), ("depart", args.depart), ("selection", args.selection),
+                      ("passages", args.passages), ("cible_pct", args.cible), ("variation", args.variation),
+                      ("variations", args.variations)):
         if val is not None:
             setattr(cfg, attr, val)
     cfg.carte_evaluation = args.carte_evaluation

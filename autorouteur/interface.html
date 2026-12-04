@@ -77,6 +77,18 @@ pre { background: var(--fond); border: 1px solid var(--bord); border-radius: 6px
 .onglets { display: flex; gap: 6px; margin-bottom: 14px; }
 .onglets button.actif { background: var(--accent-doux); border-color: var(--accent); }
 @media (max-width: 900px) { main { grid-template-columns: 1fr; } aside { border-right: 0; border-bottom: 1px solid var(--bord); } .vue-carte { grid-template-columns: 1fr; } }
+.insp-grille { display: flex; flex-wrap: wrap; gap: 10px; }
+.insp-carte { display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; color: var(--doux); max-width: 150px; }
+.insp-carte canvas { image-rendering: pixelated; border: 1px solid var(--bord); border-radius: 3px; }
+.insp-tip { position: fixed; pointer-events: none; background: var(--texte); color: var(--fond); font-size: 12px; padding: 4px 8px; border-radius: 4px; z-index: 20; display: none; white-space: nowrap; }
+.insp-actions td { text-align: center; min-width: 58px; font-variant-numeric: tabular-nums; border: 1px solid var(--bord); }
+.insp-actions td.interdit { color: var(--doux); background: repeating-linear-gradient(45deg, transparent 0 4px, color-mix(in srgb, var(--doux) 18%, transparent) 4px 6px); }
+.insp-actions td.choisi { outline: 3px solid var(--texte); outline-offset: -3px; font-weight: 700; }
+.insp-valeurs { max-height: 420px; overflow: auto; border: 1px solid var(--bord); border-radius: 6px; }
+.insp-valeurs td { font-size: 11px; padding: 2px 5px; text-align: right; border: 1px solid color-mix(in srgb, var(--bord) 60%, transparent); }
+.mini-histo { display: flex; align-items: flex-end; gap: 1px; height: 22px; width: 90px; }
+.mini-histo i { flex: 1; background: var(--accent); opacity: .7; }
+.barre { height: 8px; background: var(--accent); border-radius: 2px; display: inline-block; vertical-align: middle; }
 </style>
 </head>
 <body>
@@ -87,7 +99,8 @@ pre { background: var(--fond); border: 1px solid var(--bord); border-radius: 6px
 <main>
   <aside>
     <button class="principal" style="width:100%;margin-bottom:8px" onclick="montrerFormulaire()">+ Nouvel essai</button>
-    <button style="width:100%;margin-bottom:12px" onclick="montrerVisualiseur()">Visualiser les modèles</button>
+    <button style="width:100%;margin-bottom:8px" onclick="montrerVisualiseur()">Visualiser les modèles</button>
+    <button style="width:100%;margin-bottom:12px" onclick="montrerInspecteur()">Inspecter un modèle</button>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
       <b>Essais</b>
       <button id="btnComparer" onclick="montrerComparaison()" disabled>Comparer (0)</button>
@@ -255,6 +268,14 @@ async function montrerFormulaire(opts = {}) {
       <label>Part de l'élite<input type="number" id="f_elite" value="${G.part_elite}" step="0.01" min="0" max="1"></label>
       <label>Part des parents<input type="number" id="f_parents" value="${G.part_parents}" step="0.05" min="0" max="1"></label>
     </div>
+    <div class="ligne">
+      <label>Sélection<select id="f_selection"><option value="croisement">croisement (élite, parents, mutation)</option><option value="evolution">évolution (moyenne des variations gagnantes)</option></select></label>
+      <label>Passages par lot (N)<input type="number" id="f_passages" value="1" min="1"></label>
+      <label>Note à dépasser (%target)<input type="number" id="f_cible" placeholder="celle du modèle" step="1" min="0" max="100"></label>
+      <label>Variations par tour<input type="number" id="f_variations" value="${G.variations}" step="2" min="2"></label>
+      <label>Taille des variations<input type="number" id="f_variation" value="${G.variation}" step="0.001" min="0"></label>
+    </div>
+    <div class="aide">Évolution : de petites variations autour du modèle routent les mêmes exercices (X = exercices par génération) ; celles qui dépassent la note à atteindre sont gardées et le modèle avance vers leur moyenne. N = nombre de générations sur le même lot. Vide = garder ce qui fait mieux que le modèle actuel. Variations par tour : remplace la population (temps par tour proportionnel).</div>
     </div>
 
     <h3>Point de départ</h3>
@@ -282,6 +303,7 @@ async function lancer() {
     longueur_max: v("#f_longueur"), appareil: v("#f_appareil"), augmentation: $("#f_aug").checked,
     exercices_imitation: v("#f_exi"), taux: v("#f_taux"), dagger: v("#f_dagger"),
     population: v("#f_pop"), exercices: v("#f_exg"), mutation: v("#f_mut"), elite: v("#f_elite"), parents: v("#f_parents"),
+    selection: v("#f_selection"), passages: v("#f_passages"), cible: v("#f_cible"), variation: v("#f_variation"), variations: v("#f_variations"),
     depart: v("#f_depart")};
   function p_mode() { return $("input[name=mode]:checked").value; }
   try {
@@ -655,6 +677,181 @@ async function majComparaison() {
   setInterval(rafraichir, 4000);
   window.onresize = () => { if (vue.type === "essai") majEssai(); if (vue.type === "comparaison") majComparaison(); };
 })();
+
+// ------------------------------------------------------------------ inspecter un modèle
+let INSP = null, INSP_SRC = null, INSP_PAS = null, INSP_SIGNE = false, INSP_COUCHE = null;
+const THERMIQUE = [[0, [0, 0, 4]], [.25, [87, 16, 110]], [.5, [188, 55, 84]], [.75, [249, 142, 9]], [1, [252, 255, 164]]];
+function couleur(v, lo, hi) {
+  if (INSP_SIGNE) {
+    const m = Math.max(Math.abs(lo), Math.abs(hi)) || 1, t = Math.max(-1, Math.min(1, v / m));
+    const a = [37, 99, 201], b = [217, 72, 15], w = [245, 245, 245], c = t < 0 ? a : b, k = Math.abs(t);
+    return w.map((x, i) => Math.round(x + (c[i] - x) * k));
+  }
+  const t = hi > lo ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : .5;
+  for (let i = 1; i < THERMIQUE.length; i++) if (t <= THERMIQUE[i][0]) {
+    const [t0, c0] = THERMIQUE[i - 1], [t1, c1] = THERMIQUE[i], k = (t - t0) / (t1 - t0);
+    return c0.map((x, j) => Math.round(x + (c1[j] - x) * k));
+  }
+  return THERMIQUE.at(-1)[1];
+}
+const rgb = c => `rgb(${c[0]},${c[1]},${c[2]})`;
+function tip(e, texte) { const t = $("#insp-tip"); if (!texte) { t.style.display = "none"; return; } t.textContent = texte; t.style.display = "block"; t.style.left = (e.clientX + 14) + "px"; t.style.top = (e.clientY + 12) + "px"; }
+// Carte thermique : valeurs (lignes x colonnes) dans un canvas, valeur au survol
+function heat(valeurs, lignes, cols, px, legende, bornes) {
+  const c = document.createElement("canvas"); c.width = cols * px; c.height = lignes * px;
+  c.style.width = c.width + "px"; c.style.height = c.height + "px";
+  const lo = bornes ? bornes[0] : Math.min(...valeurs), hi = bornes ? bornes[1] : Math.max(...valeurs);
+  const g = c.getContext("2d"), im = g.createImageData(c.width, c.height);
+  for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) {
+    const v = valeurs[Math.floor(y / px) * cols + Math.floor(x / px)], col = couleur(v, lo, hi), o = (y * c.width + x) * 4;
+    im.data[o] = col[0]; im.data[o + 1] = col[1]; im.data[o + 2] = col[2]; im.data[o + 3] = 255;
+  }
+  g.putImageData(im, 0, 0);
+  c.onmousemove = e => { const r = c.getBoundingClientRect(), x = Math.floor((e.clientX - r.left) / (r.width / cols)), y = Math.floor((e.clientY - r.top) / (r.height / lignes)); if (x < 0 || y < 0 || x >= cols || y >= lignes) return tip(e); tip(e, legende(y, x, valeurs[y * cols + x])); };
+  c.onmouseleave = e => tip(e);
+  return c;
+}
+function carte(titre, canvas) { const d = document.createElement("div"); d.className = "insp-carte"; d.append(canvas); const s = document.createElement("span"); s.textContent = titre; d.append(s); return d; }
+async function montrerInspecteur() {
+  vue = {type: "inspecteur"}; rafraichir();
+  $("#contenu").innerHTML = `<div class="bloc"><h2>Inspecter un modèle</h2><div class="vide">Chargement...</div></div>`;
+  let M = [], B = [];
+  try { [M, B] = await Promise.all([api("/api/modeles"), api("/api/bibliotheque")]); } catch (e) {}
+  if (vue.type !== "inspecteur") return;
+  const opt = [...B.filter(b => b.compatible).map(b => `<option value="biblio:${esc(b.nom)}">bibliothèque : ${esc(b.nom)} (note ${fr(b.note)})</option>`),
+    ...M.filter(m => !m.ancien_format && m.modeles.meilleur).map(m => `<option value="essai:${esc(m.nom)}">${esc(m.nom)} · meilleur modèle (note ${fr(m.meilleure)})</option>`)].join("");
+  $("#contenu").innerHTML = `
+  <div id="insp-tip" class="insp-tip"></div>
+  <div class="bloc"><h2>Inspecter un modèle</h2>
+    <div class="aide">L'architecture du réseau, ses poids couche par couche en carte thermique, et ce qu'il voit et calcule à chaque pas d'une piste. Calculé sur le processeur : un entraînement en cours n'est pas gêné.</div>
+    <div class="ligne"><label>Modèle<select id="i_src">${opt || '<option value="">aucun modèle compatible</option>'}</select></label>
+      <label class="case"><input type="checkbox" id="i_signe"> Couleurs signées (bleu négatif, rouge positif) au lieu de thermique</label>
+      <button class="principal" onclick="chargerInspecteur()">Inspecter</button></div>
+    <div id="i_resume"></div></div>
+  <div class="bloc"><h2>Ce que voit le réseau, et ce qu'il calcule</h2>
+    <div class="ligne"><label>Carte<select id="i_carte">${(INFOS.cartes || []).map(c => `<option ${c === "EDV2" ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>
+      <label>Piste n°<input type="number" id="i_exo" value="0" min="0"></label>
+      <label>Pas<input type="number" id="i_pas" value="0" min="0"></label>
+      <button onclick="pasInspecteur(-1)">◀ pas</button><button onclick="pasInspecteur(1)">pas ▶</button>
+      <button onclick="calculerPas()">Calculer</button></div>
+    <div id="i_pas_res" class="aide">Choisissez un modèle puis « Inspecter ».</div></div>
+  <div class="bloc"><h2>Poids couche par couche</h2>
+    <div class="ligne"><label>Couche<select id="i_couche"></select></label><label class="case"><input type="checkbox" id="i_texte"> Valeurs en texte</label></div>
+    <div id="i_poids" class="aide">—</div></div>`;
+  $("#i_signe").onchange = () => { INSP_SIGNE = $("#i_signe").checked; if (INSP) { dessinerPoids(); if (INSP_PAS) dessinerPas(); } };
+  $("#i_couche").onchange = () => { INSP_COUCHE = $("#i_couche").value; dessinerPoids(); };
+  $("#i_texte").onchange = dessinerPoids;
+  if (opt) chargerInspecteur();
+}
+function requeteSource() {
+  const v = $("#i_src").value; if (!v) return null;
+  return v.startsWith("biblio:") ? `biblio=${encodeURIComponent(v.slice(7))}` : `essai=${encodeURIComponent(v.slice(6))}&modele=meilleur`;
+}
+async function chargerInspecteur() {
+  const q = requeteSource(); if (!q) return;
+  INSP_SRC = q; $("#i_resume").innerHTML = '<div class="aide">Lecture du modèle...</div>';
+  try { INSP = await api("/api/inspecter?" + q); } catch (e) { $("#i_resume").innerHTML = `<p class="erreur">${esc(e.message)}</p>`; return; }
+  const I = INSP, inf = I.infos;
+  $("#i_resume").innerHTML = `<div class="chiffres">
+      <div><b>${esc(I.vision)}</b><span>vision : ${I.vues.map(v => `${v[0]}×${v[0]} cases de ${fr(v[1], 2)} mm`).join(" · ")}</span></div>
+      <div><b>${I.nb_poids.toLocaleString("fr-FR")}</b><span>poids</span></div>
+      <div><b>${fr(inf.validation, 2)}</b><span>note sur la carte d'évaluation</span></div>
+      <div><b>${esc(inf.mode || "–")}</b><span>${inf.iteration != null ? "lot " + inf.iteration : inf.generation != null ? "génération " + inf.generation : ""} ${esc(inf.source || "")}</span></div></div>
+    <h3>Architecture</h3><div style="overflow-x:auto"><table><tr><th>Couche</th><th>Rôle</th><th>Forme</th><th>Poids</th><th>Moyenne</th><th>Écart</th><th>Min</th><th>Max</th><th>Répartition</th></tr>
+    ${I.couches.map(c => { const s = c.stats, mx = Math.max(...s.histo) || 1; return `<tr style="cursor:pointer" onclick="INSP_COUCHE='${c.nom}';$('#i_couche').value='${c.nom}';dessinerPoids();$('#i_poids').scrollIntoView({behavior:'smooth'})"><td><b>${esc(c.nom)}</b></td><td>${esc(c.description)}</td><td>${c.forme.join(" × ")}</td><td>${s.n.toLocaleString("fr-FR")}</td><td>${fr(s.moyenne, 4)}</td><td>${fr(s.ecart, 4)}</td><td>${fr(s.min, 3)}</td><td>${fr(s.max, 3)}</td><td><div class="mini-histo" title="${fr(s.min, 3)} à ${fr(s.max, 3)}">${s.histo.map(h => `<i style="height:${Math.max(1, h / mx * 100)}%"></i>`).join("")}</div></td></tr>`; }).join("")}</table></div>
+    <div class="aide">Cliquez sur une couche pour voir ses poids. Le flux : chaque vue (11 canaux) traverse 3 étages de convolution, puis tout rejoint les 30 nombres dans la couche dense (64 neurones), puis la sortie (35 actions), à laquelle s'ajoute l'instinct.</div>`;
+  $("#i_couche").innerHTML = I.couches.map(c => `<option value="${c.nom}">${esc(c.nom)} · ${c.forme.join("×")}</option>`).join("");
+  INSP_COUCHE = INSP_COUCHE && I.couches.some(c => c.nom === INSP_COUCHE) ? INSP_COUCHE : "d2.w";
+  $("#i_couche").value = INSP_COUCHE;
+  dessinerPoids(); calculerPas();
+}
+function nomEntreeDense(i) {
+  const I = INSP, parVue = 256;
+  const nv = I.vues.length;
+  if (i < nv * parVue) { const v = Math.floor(i / parVue), r = i % parVue, c = Math.floor(r / 16), y = Math.floor((r % 16) / 4), x = r % 4; return `vue ${v + 1}, canal ${c + 1} de l'étage 3, case (${y}, ${x})`; }
+  return I.scalaires[i - nv * parVue] || `entrée ${i}`;
+}
+function dessinerPoids() {
+  if (!INSP) return;
+  const c = INSP.couches.find(x => x.nom === INSP_COUCHE), el = $("#i_poids"); if (!c) return;
+  const v = c.valeurs, f = c.forme, lo = c.stats.min, hi = c.stats.max;
+  el.innerHTML = `<div class="aide">${esc(c.description)} · ${f.join(" × ")} = ${c.stats.n.toLocaleString("fr-FR")} valeurs, de ${fr(lo, 4)} à ${fr(hi, 4)}. Survolez pour la valeur exacte.</div>`;
+  const zone = document.createElement("div"); zone.style.overflowX = "auto"; el.append(zone);
+  if (f.length === 4) {
+    // filtres de convolution : une ligne par filtre de sortie, une tuile 3×3 par canal d'entrée
+    const [co, ci] = f, g = document.createElement("div"); g.className = "insp-grille";
+    const entree = n => c.nom.endsWith("c0.w") ? INSP.canaux[n] : `canal ${n + 1} de l'étage précédent`;
+    for (let o = 0; o < co; o++) {
+      const vals = [];
+      for (let y = 0; y < 3; y++) for (let i = 0; i < ci; i++) for (let x = 0; x < 3; x++) vals.push(v[((o * ci + i) * 3 + y) * 3 + x]);
+      g.append(carte(`filtre ${o + 1}`, heat(vals, 3, ci * 3, 10, (y, x, val) => `filtre ${o + 1} · entrée : ${entree(Math.floor(x / 3))} · case (${y}, ${x % 3}) : ${fr(val, 4)}`, [lo, hi])));
+    }
+    zone.append(g);
+  } else if (f.length === 2) {
+    const [n_in, n_out] = f, px = c.nom === "d1.w" ? 3 : 14;
+    // d1 : une colonne par entrée (798), une ligne par neurone (64) ; d2 : une ligne par neurone, une colonne par action
+    const vals = [];
+    for (let o = 0; o < n_out; o++) for (let i = 0; i < n_in; i++) vals.push(v[i * n_out + o]);
+    const lab = c.nom === "d1.w" ? (y, x, val) => `${nomEntreeDense(x)} → neurone ${y + 1} : ${fr(val, 4)}` : (y, x, val) => `neurone ${x + 1} → ${INSP.actions[y]} : ${fr(val, 4)}`;
+    if (c.nom === "d1.w") zone.append(heat(vals, n_out, n_in, px, lab, [lo, hi]));
+    else { const t = []; for (let a = 0; a < n_out; a++) for (let i = 0; i < n_in; i++) t.push(v[i * n_out + a]); zone.append(heat(t, n_out, n_in, px, lab, [lo, hi])); }
+  } else {
+    const n = v.length, px = n > 40 ? 16 : 28;
+    zone.append(heat(v, 1, n, px, (y, x, val) => `${c.nom.startsWith("d2") ? INSP.actions[x] : (c.nom === "instinct" ? "instinct" : "neurone " + (x + 1))} : ${fr(val, 4)}`, [lo, hi]));
+  }
+  if ($("#i_texte").checked) {
+    if (v.length > 6000) { el.insertAdjacentHTML("beforeend", `<p class="aide">Trop de valeurs pour un tableau (${v.length.toLocaleString("fr-FR")}) : survolez la carte thermique.</p>`); return; }
+    const cols = f.length === 4 ? 9 : (f.length === 2 ? f[1] : Math.min(16, v.length)), lignes = Math.ceil(v.length / cols);
+    let h = '<div class="insp-valeurs"><table>';
+    for (let r = 0; r < lignes; r++) { h += "<tr>"; for (let k = 0; k < cols; k++) { const val = v[r * cols + k]; if (val === undefined) { h += "<td></td>"; continue; } const col = couleur(val, lo, hi), sombre = col[0] * .3 + col[1] * .59 + col[2] * .11 < 128; h += `<td style="background:${rgb(col)};color:${sombre ? "#fff" : "#111"}">${val.toFixed(3)}</td>`; } h += "</tr>"; }
+    el.insertAdjacentHTML("beforeend", h + "</table></div>");
+  }
+}
+function pasInspecteur(d) { const i = $("#i_pas"); i.value = Math.max(0, (+i.value || 0) + d); calculerPas(); }
+async function calculerPas() {
+  if (!INSP_SRC) return;
+  const q = `${INSP_SRC}&carte=${encodeURIComponent($("#i_carte").value)}&exo=${+$("#i_exo").value || 0}&pas=${+$("#i_pas").value || 0}`;
+  $("#i_pas_res").innerHTML = '<div class="aide">Calcul...</div>';
+  try { INSP_PAS = await api("/api/inspecter_pas?" + q); } catch (e) { $("#i_pas_res").innerHTML = `<p class="erreur">${esc(e.message)}</p>`; return; }
+  $("#i_pas").value = INSP_PAS.pas; $("#i_exo").max = INSP_PAS.nb_exercices - 1;
+  dessinerPas();
+}
+function dessinerPas() {
+  const P = INSP_PAS, I = INSP, el = $("#i_pas_res"); if (!P || !I) return;
+  el.innerHTML = `<div class="aide"><b>${esc(P.net || "piste")}</b> (piste ${P.exercice + 1} sur ${P.nb_exercices} de ${esc(P.carte)}) · pas ${P.pas} · tête en (${fr(P.position[0], 2)} ; ${fr(P.position[1], 2)}) mm sur ${esc(P.couche)}${P.termine ? (P.arrive ? " · arrivée au pad" : " · arrêtée (" + (P.collision ? "collision" : "impasse ou trop de pas") + ")") : ""}</div>`;
+  // Petit plan : votre piste et le chemin du réseau jusqu'ici
+  const pts = P.reference.concat(P.trace.map(t => [t[0], t[1]])), xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const x0 = Math.min(...xs) - 1, x1 = Math.max(...xs) + 1, y0 = Math.min(...ys) - 1, y1 = Math.max(...ys) + 1, k = Math.min(260 / (x1 - x0), 180 / (y1 - y0));
+  const X = v => (v - x0) * k, Y = v => (v - y0) * k, ligne = (ps, c, w) => `<polyline points="${ps.map(p => X(p[0]) + "," + Y(p[1])).join(" ")}" fill="none" stroke="${c}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  const plan = `<svg width="${(x1 - x0) * k}" height="${(y1 - y0) * k}" style="background:var(--fond);border:1px solid var(--bord);border-radius:6px">${ligne(P.reference, "var(--doux)", 5)}${ligne(P.trace, "var(--accent)", 2)}<circle cx="${X(P.position[0])}" cy="${Y(P.position[1])}" r="4" fill="var(--s2)"/></svg>`;
+  el.insertAdjacentHTML("beforeend", `<div class="ligne" style="align-items:flex-start">${plan}<div class="aide" style="max-width:420px">Gris large : votre piste. Bleu : le chemin du réseau jusqu'ici. Point orange : la tête de piste, au centre des vues ci-dessous. Changez de pas avec ◀ ▶.</div></div>`);
+  // Matrice de vision : 3 vues × 11 canaux
+  I.vues.forEach((vv, i) => {
+    el.insertAdjacentHTML("beforeend", `<h3>Vue ${i + 1} : ${vv[0]} × ${vv[0]} cases de ${fr(vv[1], 2)} mm (${fr(vv[0] * vv[1], 0)} mm de côté)</h3>`);
+    const g = document.createElement("div"); g.className = "insp-grille"; const n = P.vues[i].taille, px = Math.max(2, Math.floor(128 / n));
+    P.vues[i].canaux.forEach((ch, c) => g.append(carte(I.canaux[c], heat(ch, n, n, px, (y, x, val) => `${I.canaux[c]} · case (${y}, ${x}) : ${fr(val, 3)}`, [0, 1]))));
+    el.append(g);
+  });
+  // Les 30 nombres d'entrée
+  const sc = P.scalaires, mx = Math.max(...sc.map(Math.abs)) || 1;
+  el.insertAdjacentHTML("beforeend", `<h3>Les 30 nombres d'entrée</h3><div style="columns:2 320px">${sc.map((v, i) => `<div style="break-inside:avoid;font-size:12.5px;display:flex;gap:8px;align-items:center"><span style="flex:1">${esc(I.scalaires[i])}</span><b style="min-width:58px;text-align:right">${fr(v, 3)}</b><span class="barre" style="width:${Math.abs(v) / mx * 60}px;opacity:${v ? 1 : .2}"></span></div>`).join("")}</div>`);
+  // Activations des convolutions
+  P.convolutions.forEach((etages, i) => etages.forEach((et, j) => {
+    el.insertAdjacentHTML("beforeend", `<h3>Vue ${i + 1}, étage de convolution ${j + 1} : ${et.canaux.length} cartes de ${et.taille} × ${et.taille}</h3>`);
+    const g = document.createElement("div"), px = Math.max(4, Math.floor(64 / et.taille)); g.className = "insp-grille";
+    et.canaux.forEach((ch, c) => g.append(carte(`canal ${c + 1}`, heat(ch, et.taille, et.taille, px, (y, x, val) => `vue ${i + 1}, étage ${j + 1}, canal ${c + 1}, case (${y}, ${x}) : ${fr(val, 3)}`))));
+    el.append(g);
+  }));
+  el.insertAdjacentHTML("beforeend", `<h3>Couche dense : les 64 neurones</h3>`);
+  el.append(heat(P.dense, 2, 32, 18, (y, x, val) => `neurone ${y * 32 + x + 1} : ${fr(val, 3)}`));
+  // Sortie : 35 actions
+  const pr = P.probas, sco = P.scores, lo = Math.min(...pr), hi = Math.max(...pr);
+  const cel = a => { const col = couleur(pr[a], lo, hi), sombre = col[0] * .3 + col[1] * .59 + col[2] * .11 < 128; return `<td class="${P.autorise[a] ? "" : "interdit"} ${a === P.choix ? "choisi" : ""}" style="${P.autorise[a] ? `background:${rgb(col)};color:${sombre ? "#fff" : "#111"}` : ""}" title="${esc(I.actions[a])} · score ${fr(sco[a], 3)}${a < 32 ? " dont instinct " + fr(P.instinct[a], 3) : ""}">${P.autorise[a] ? fr(100 * pr[a], 1) + " %" : "interdit"}</td>`; };
+  let t = `<h3>Sortie : probabilité de chaque action (case encadrée : l'action choisie)</h3><div style="overflow-x:auto"><table class="insp-actions"><tr><th>Longueur</th>${["→", "↘", "↓", "↙", "←", "↖", "↑", "↗"].map(d => `<th style="text-align:center">${d}</th>`).join("")}</tr>`;
+  I.longueurs.forEach((L, li) => { t += `<tr><th>${fr(L, L < .1 ? 2 : 1)} mm</th>${[0, 1, 2, 3, 4, 5, 6, 7].map(dd => cel(li * 8 + dd)).join("")}</tr>`; });
+  t += `<tr><th>Vias</th>${[32, 33, 34].map(cel).join("")}<td colspan="5" style="text-align:left;color:var(--doux)">vers les autres couches</td></tr></table></div>`;
+  el.insertAdjacentHTML("beforeend", t + `<div class="aide">Choix : <b>${esc(I.actions[P.choix])}</b>. Survolez une case pour le score brut et la part de l'instinct.</div>`);
+}
 </script>
 </body>
 </html>

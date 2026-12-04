@@ -50,6 +50,17 @@ class Config:
     graine: int = 0
     vision: str = "3vues"               # voir simulateur.VISIONS : 3vues, unique_025, unique_01
     demi_precision: bool = False        # convolutions en float16 : utile pour les grandes visions
+    # Sélection : « croisement » (élite, parents, croisement, mutation) ou « evolution » :
+    # de petites variations autour d'un modèle central, on garde celles dont la note dépasse le
+    # seuil, et le modèle central avance vers la moyenne des gagnantes (stratégie d'évolution).
+    selection: str = "croisement"
+    passages: int = 1                   # évolution : N, nombre de générations sur le même lot d'exercices
+    cible_pct: float = None             # évolution : %target, seuil de note pour garder une variation
+                                        # (None = la note du modèle central sur ce lot : on garde ce qui l'améliore)
+    variation: float = 0.01             # évolution : taille des variations autour du modèle central
+    variations: int = 126               # évolution : nombre de variations créées par tour (arrondi au pair :
+                                        # elles vont par paires opposées) ; la population = variations + 1 (le centre)
+    pas_evolution: float = 1.0          # évolution : part du chemin vers la moyenne des gagnantes
 
 
 # Les données (chargement, carte d'évaluation, augmentation) sont communes aux deux modes
@@ -80,6 +91,9 @@ class Entraineur:
         self.rng = random.Random(self.cfg.graine)
         self.etat = Etat()
         self.gen_torch = torch.Generator(device=self.device).manual_seed(self.cfg.graine)
+        if self.cfg.selection == "evolution" and self.cfg.variations:
+            # En évolution, la population = le centre + les variations (par paires opposées)
+            self.cfg.population = 2 * max(1, (int(self.cfg.variations) + 1) // 2) + 1
         if not self.charger():
             P = self.cfg.population
             if self.cfg.depart:
@@ -142,6 +156,8 @@ class Entraineur:
 
     # --------------------------------------------------------------- une génération
     def generation(self, problemes):
+        if self.cfg.selection == "evolution":
+            return self.generation_evolution(problemes)
         cfg = self.cfg
         P = self.pop.shape[0]
         fit, notes, st, _, _ = self.evaluer(self.pop, problemes)
@@ -185,6 +201,49 @@ class Entraineur:
             "arrivee_meilleur_pct": round(100 * float(st["arrived"][:, order[0]].float().mean()), 1),
             "collision_meilleur_pct": round(100 * float(st["crashed"][:, order[0]].float().mean()), 1),
             "mutation_moyenne": round(float(self.sigma.mean()), 5),
+        }
+
+    def generation_evolution(self, problemes):
+        """Une génération de la stratégie d'évolution. pop[0] = le modèle central ; les autres
+        individus = le centre plus une petite variation, par paires opposées (+e et -e), ce qui
+        rend la comparaison plus juste. Toutes les variations routent les mêmes exercices."""
+        cfg = self.cfg
+        P = self.pop.shape[0]
+        centre = self.pop[0].clone()
+        n = (P - 1) // 2
+        g = self.gen_torch
+        eps = torch.randn((n, centre.numel()), device=self.device, generator=g)
+        variations = torch.cat([eps, -eps])                                 # (2n, poids)
+        self.pop = torch.cat([centre[None], centre[None] + cfg.variation * variations])
+        fit, notes, st, _, _ = self.evaluer(self.pop, problemes)
+        note_centre = float(fit[0])
+        seuil = note_centre if cfg.cible_pct is None else float(cfg.cible_pct)
+        gains = fit[1:] - seuil
+        gagnantes = gains > 0
+        if not gagnantes.any():
+            # Aucune variation ne passe le seuil : on prend le meilleur quart, à poids égal
+            k = max(1, len(gains) // 4)
+            idx = torch.topk(fit[1:], k).indices
+            poids = torch.zeros_like(gains)
+            poids[idx] = 1.0
+        else:
+            poids = gains.clamp(min=0)
+        direction = (poids[:, None] * variations).sum(0) / poids.sum().clamp_min(1e-9)
+        nouveau = centre + cfg.pas_evolution * cfg.variation * direction
+        # (Pas d'« ancre » ici : c'est le retour au meilleur modèle évalué qui protège le centre.)
+        # La population sauvegardée = le nouveau centre en tête (c'est lui qui est évalué sur EDV2)
+        self.pop[0] = nouveau
+        self.sigma = torch.full((P,), cfg.variation, device=self.device)
+        best = int(torch.argmax(fit))
+        return {
+            "generation": self.etat.generation,
+            "meilleur": round(float(fit[best]), 2),
+            "moyenne": round(float(fit.mean()), 2),
+            "centre": round(note_centre, 2),
+            "gagnantes": int(gagnantes.sum()),
+            "arrivee_meilleur_pct": round(100 * float(st["arrived"][:, best].float().mean()), 1),
+            "collision_meilleur_pct": round(100 * float(st["crashed"][:, best].float().mean()), 1),
+            "mutation_moyenne": cfg.variation,
         }
 
     def valider(self, genes=None):
@@ -244,10 +303,15 @@ class Entraineur:
             return (self._fixes or []) + (self.d.preparer(self.rng.sample(items, n), self.rng) if n > 0 else [])
 
         fut = pool.submit(next_batch)
+        pbs, restants = None, 0
         while time.time() < fin_epoch and not os.path.exists(arret):
             t0 = time.time()
-            pbs = fut.result()
-            fut = pool.submit(next_batch)  # le lot suivant se prépare pendant le calcul
+            if restants <= 0:
+                # Nouveau lot d'exercices (en évolution, gardé pendant N passages)
+                pbs = fut.result()
+                fut = pool.submit(next_batch)  # le lot suivant se prépare pendant le calcul
+                restants = max(1, cfg.passages) if cfg.selection == "evolution" else 1
+            restants -= 1
             info = self.generation(pbs)
             self.etat.generation += 1
             dt = time.time() - t0

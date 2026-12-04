@@ -77,10 +77,10 @@ def test_imitation_apprend(tmp_path):
     cfg = imitation.ConfigImitation(exercices_par_lot=4, evaluation_tous_les=2, sauvegarde_tous_les=2, taux_apprentissage=3e-3)
     imi = imitation.Imitateur(d, str(tmp_path / "imi"), cfg, "cpu")
     pbs = d.preparer(d.train, random.Random(0), chevelu=False, augmenter=False)
-    avant, _ = imi.passe(pbs, apprendre=False)
+    avant, _, _ = imi.passe(pbs, apprendre=False)
     for _ in range(15):
         imi.passe(pbs, apprendre=True)
-    apres, _ = imi.passe(pbs, apprendre=False)
+    apres, _, _ = imi.passe(pbs, apprendre=False)
     assert apres < avant
     # 2 lots exactement, quelle que soit la vitesse du PC : le fichier ARRETER est déposé après le 2e
     imi.cfg.evaluation_tous_les = 1
