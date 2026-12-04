@@ -30,8 +30,11 @@ def parser():
     ap.add_argument("--sans-augmentation", action="store_true", help="pas de rotations ni de miroirs")
     ap.add_argument("--depart", help="modèle de départ (mode hybride), ex. essais\\imitation\\meilleur_modele.pt")
     ap.add_argument("--appareil", help="cuda ou cpu (par défaut : cuda si disponible)")
-    ap.add_argument("--selection", choices=["croisement", "evolution"],
-                    help="croisement (défaut) ou evolution : variations autour d'un modèle central, moyenne des gagnantes")
+    ap.add_argument("--selection", choices=["croisement", "evolution", "mutation"],
+                    help="croisement (défaut), evolution (variations autour d'un modèle central, moyenne des gagnantes) "
+                         "ou mutation (chaque poids retouché de +o puis -o, gains positifs appliqués ensemble)")
+    ap.add_argument("--o", type=float, dest="mutation_o", help="mutation : taille de la retouche o (défaut 0,02)")
+    ap.add_argument("--couches", help="mutation : couches retouchées, ex. d2 (sortie, défaut) ou d2,d1")
     ap.add_argument("--passages", type=int, help="évolution : N, générations sur le même lot d'exercices (défaut 1)")
     ap.add_argument("--cible", type=float, help="évolution : %%target, note à dépasser pour garder une variation "
                                                  "(défaut : la note du modèle central sur le lot)")
@@ -51,7 +54,8 @@ def main(argv=None):
                       ("part_parents", args.parents), ("longueur_max_mm", args.longueur_max),
                       ("vision", args.vision), ("depart", args.depart), ("selection", args.selection),
                       ("passages", args.passages), ("cible_pct", args.cible), ("variation", args.variation),
-                      ("variations", args.variations)):
+                      ("variations", args.variations), ("mutation_o", args.mutation_o),
+                      ("couches_mutation", args.couches)):
         if val is not None:
             setattr(cfg, attr, val)
     cfg.carte_evaluation = args.carte_evaluation

@@ -232,6 +232,8 @@ async function montrerFormulaire(opts = {}) {
       <label><input type="radio" name="mode" value="hybride" checked> <b>Hybride</b><small>Imitation de vos pistes, puis affinage génétique. Conseillé.</small></label>
       <label><input type="radio" name="mode" value="genetique"> <b>Génétique</b><small>Uniquement l'algorithme génétique, en partant de zéro.</small></label>
       <label><input type="radio" name="mode" value="imitation"> <b>Imitation</b><small>Uniquement l'apprentissage supervisé sur vos pistes.</small></label>
+      <label><input type="radio" name="mode" value="evolution"> <b>Évolution</b><small>Variations autour d'un modèle entraîné ; il avance vers la moyenne des variations gagnantes.</small></label>
+      <label><input type="radio" name="mode" value="mutation"> <b>Mutation</b><small>Chaque poids retouché de +o puis −o ; les retouches gagnantes sont appliquées ensemble.</small></label>
     </div>
 
     <h3>Durée</h3>
@@ -260,22 +262,29 @@ async function montrerFormulaire(opts = {}) {
       <label>Part max jouée par le réseau (DAgger)<input type="number" id="f_dagger" value="${I.dagger_max}" step="0.05" min="0" max="1"></label>
     </div></div>
 
-    <div id="s_gen"><h3>Algorithme génétique</h3>
+    <div id="s_gen"><h3 id="t_gen">Algorithme génétique</h3>
     <div class="ligne">
+      <label>Exercices par génération (X)<input type="number" id="f_exg" value="${G.exercices_par_generation}" min="1"></label>
+      <label id="g_sel">Affinage par<select id="f_selection"><option value="croisement">croisement (élite, parents, mutation)</option><option value="evolution">évolution</option><option value="mutation">mutation poids par poids</option></select></label>
+    </div>
+    <div class="ligne" id="g_crois">
       <label>Population<input type="number" id="f_pop" value="${G.population}" min="4"></label>
-      <label>Exercices par génération<input type="number" id="f_exg" value="${G.exercices_par_generation}" min="1"></label>
       <label>Force de mutation<input type="number" id="f_mut" value="${G.mutation_initiale}" step="0.005" min="0"></label>
       <label>Part de l'élite<input type="number" id="f_elite" value="${G.part_elite}" step="0.01" min="0" max="1"></label>
       <label>Part des parents<input type="number" id="f_parents" value="${G.part_parents}" step="0.05" min="0" max="1"></label>
     </div>
-    <div class="ligne">
-      <label>Sélection<select id="f_selection"><option value="croisement">croisement (élite, parents, mutation)</option><option value="evolution">évolution (moyenne des variations gagnantes)</option></select></label>
+    <div id="g_evo"><div class="ligne">
+      <label>Variations par tour<input type="number" id="f_variations" value="${G.variations}" step="2" min="2"></label>
+      <label>Taille des variations (σ)<input type="number" id="f_variation" value="${G.variation}" step="0.001" min="0"></label>
       <label>Passages par lot (N)<input type="number" id="f_passages" value="1" min="1"></label>
       <label>Note à dépasser (%target)<input type="number" id="f_cible" placeholder="celle du modèle" step="1" min="0" max="100"></label>
-      <label>Variations par tour<input type="number" id="f_variations" value="${G.variations}" step="2" min="2"></label>
-      <label>Taille des variations<input type="number" id="f_variation" value="${G.variation}" step="0.001" min="0"></label>
     </div>
-    <div class="aide">Évolution : de petites variations autour du modèle routent les mêmes exercices (X = exercices par génération) ; celles qui dépassent la note à atteindre sont gardées et le modèle avance vers leur moyenne. N = nombre de générations sur le même lot. Vide = garder ce qui fait mieux que le modèle actuel. Variations par tour : remplace la population (temps par tour proportionnel).</div>
+    <div class="aide">Évolution : de petites variations autour du modèle routent les mêmes X exercices ; celles qui dépassent la note à atteindre sont gardées et le modèle avance vers leur moyenne. N = générations sur le même lot. %target vide = garder ce qui fait mieux que le modèle actuel.</div></div>
+    <div id="g_mut"><div class="ligne">
+      <label>Retouche (o)<input type="number" id="f_o" value="${G.mutation_o}" step="0.005" min="0"></label>
+      <label>Couches retouchées<input id="f_couches" value="${G.couches_mutation}" size="10"></label>
+    </div>
+    <div class="aide">Mutation : chaque poids des couches choisies est retouché de +o puis de −o sur les mêmes X exercices ; à la fin du tour, les retouches qui améliorent la note sont appliquées ensemble et gardées si l'ensemble fait mieux. « d2 » = couche de sortie (2 275 poids, environ 30 min par tour) ; « d1 » = couche dense (51 000 poids, très long).</div></div>
     </div>
 
     <h3>Point de départ</h3>
@@ -284,13 +293,26 @@ async function montrerFormulaire(opts = {}) {
 
     <div class="ligne" style="margin-top:14px"><button class="principal" onclick="lancer()">Lancer l'essai</button><span id="f_msg"></span></div>
   </div>`;
-  const majMode = () => {
+  const majSel = () => {
     const m = $("input[name=mode]:checked").value;
-    $("#d_imi").style.display = m === "hybride" ? "" : "none";
-    $("#s_imi").style.display = m === "genetique" ? "none" : "";
-    $("#s_gen").style.display = m === "imitation" ? "none" : "";
-    $("#t_duree").textContent = m === "hybride" ? "Affinage génétique (minutes)" : "Durée (minutes)";
+    const s = m === "evolution" || m === "mutation" ? m : (m === "genetique" ? "croisement" : $("#f_selection").value);
+    $("#g_crois").style.display = s === "croisement" ? "" : "none";
+    $("#g_evo").style.display = s === "evolution" ? "" : "none";
+    $("#g_mut").style.display = s === "mutation" ? "" : "none";
   };
+  const majMode = () => {
+    const m = $("input[name=mode]:checked").value, affinage = m === "evolution" || m === "mutation";
+    $("#d_imi").style.display = m === "hybride" ? "" : "none";
+    $("#s_imi").style.display = m === "hybride" || m === "imitation" ? "" : "none";
+    $("#s_gen").style.display = m === "imitation" ? "none" : "";
+    $("#g_sel").style.display = m === "hybride" ? "" : "none";
+    $("#t_gen").textContent = m === "evolution" ? "Évolution" : m === "mutation" ? "Mutation" : "Algorithme génétique";
+    $("#t_duree").textContent = m === "hybride" ? "Affinage génétique (minutes)" : "Durée (minutes)";
+    // Évolution et mutation affinent un modèle : on propose d'office le meilleur de la bibliothèque
+    if (affinage && !$("#f_depart").value) { const o = [...$("#f_depart").options].find(x => x.value.startsWith("biblio:")) || [...$("#f_depart").options].find(x => x.value); if (o) $("#f_depart").value = o.value; }
+    majSel();
+  };
+  $("#f_selection").onchange = majSel;
   if (opts.mode) $(`input[name=mode][value=${opts.mode}]`).checked = true;
   if (opts.depart) $("#f_depart").value = opts.depart;
   if (opts.nom) $("#f_nom").value = opts.nom;
@@ -304,6 +326,7 @@ async function lancer() {
     exercices_imitation: v("#f_exi"), taux: v("#f_taux"), dagger: v("#f_dagger"),
     population: v("#f_pop"), exercices: v("#f_exg"), mutation: v("#f_mut"), elite: v("#f_elite"), parents: v("#f_parents"),
     selection: v("#f_selection"), passages: v("#f_passages"), cible: v("#f_cible"), variation: v("#f_variation"), variations: v("#f_variations"),
+    o: v("#f_o"), couches: v("#f_couches"),
     depart: v("#f_depart")};
   function p_mode() { return $("input[name=mode]:checked").value; }
   try {

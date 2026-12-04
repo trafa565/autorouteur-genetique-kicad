@@ -61,6 +61,11 @@ class Config:
     variations: int = 126               # évolution : nombre de variations créées par tour (arrondi au pair :
                                         # elles vont par paires opposées) ; la population = variations + 1 (le centre)
     pas_evolution: float = 1.0          # évolution : part du chemin vers la moyenne des gagnantes
+    # Sélection « mutation » (recherche poids par poids) : chaque poids des couches choisies est
+    # retouché de +o puis de -o, sur le même lot d'exercices ; à la fin du tour, toutes les retouches
+    # qui améliorent la note sont appliquées ensemble, et gardées seulement si l'ensemble fait mieux.
+    mutation_o: float = 0.02            # o : taille de la retouche
+    couches_mutation: str = "d2"        # couches retouchées : noms séparés par des virgules (d2 = sortie, d1, v0...)
 
 
 # Les données (chargement, carte d'évaluation, augmentation) sont communes aux deux modes
@@ -158,6 +163,8 @@ class Entraineur:
     def generation(self, problemes):
         if self.cfg.selection == "evolution":
             return self.generation_evolution(problemes)
+        if self.cfg.selection == "mutation":
+            return self.generation_mutation(problemes)
         cfg = self.cfg
         P = self.pop.shape[0]
         fit, notes, st, _, _ = self.evaluer(self.pop, problemes)
@@ -246,6 +253,75 @@ class Entraineur:
             "mutation_moyenne": cfg.variation,
         }
 
+    def indices_mutation(self):
+        """Indices (dans le vecteur de gènes) des poids des couches à retoucher."""
+        voulues = [c.strip() for c in self.cfg.couches_mutation.split(",") if c.strip()]
+        idx, i = [], 0
+        for nom, forme in reseau.shapes():
+            n = math.prod(forme)
+            if any(nom == v or nom.startswith(v + ".") for v in voulues):
+                idx.append(torch.arange(i, i + n, device=self.device))
+            i += n
+        if not idx:
+            raise ValueError(f"Aucune couche ne correspond à « {self.cfg.couches_mutation} »")
+        return torch.cat(idx)
+
+    def generation_mutation(self, problemes):
+        """Une génération de la recherche poids par poids. pop[0] = le modèle central ; chaque autre
+        individu = le centre avec UN poids retouché de +o ou -o. Tous routent le même lot, gardé
+        jusqu'à la fin du tour (self._garder_lot)."""
+        cfg = self.cfg
+        P = self.pop.shape[0]
+        if getattr(self, "_mut", None) is None:
+            idx = self.indices_mutation()
+            # Candidats du tour : chaque poids avec +o, puis chaque poids avec -o
+            self._mut = {"idx": idx, "signe": torch.cat([torch.ones(len(idx)), -torch.ones(len(idx))]).to(self.device),
+                         "poids": torch.cat([idx, idx]), "pos": 0, "gain": torch.zeros(len(idx), device=self.device),
+                         "meilleur_signe": torch.zeros(len(idx), device=self.device)}
+        M = self._mut
+        centre = self.pop[0].clone()
+        n = min(P - 1, len(M["poids"]) - M["pos"])
+        sl = slice(M["pos"], M["pos"] + n)
+        pop = centre[None].repeat(n + 1, 1)
+        rang = torch.arange(1, n + 1, device=self.device)
+        pop[rang, M["poids"][sl]] += cfg.mutation_o * M["signe"][sl]
+        fit, notes, st, _, _ = self.evaluer(pop, problemes)
+        gains = fit[1:] - fit[0]
+        # Pour chaque poids testé, on garde le meilleur gain positif et son signe
+        k = (torch.arange(M["pos"], M["pos"] + n, device=self.device) % len(M["idx"]))
+        mieux = gains > M["gain"][k]
+        M["gain"][k] = torch.where(mieux, gains, M["gain"][k])
+        M["meilleur_signe"][k] = torch.where(mieux, M["signe"][sl], M["meilleur_signe"][k])
+        M["pos"] += n
+        info = {"generation": self.etat.generation, "meilleur": round(float(fit.max()), 2), "moyenne": round(float(fit.mean()), 2),
+                "centre": round(float(fit[0]), 2), "testes": M["pos"], "a_tester": len(M["poids"]),
+                "gains_positifs": int((M["gain"] > 0).sum()), "mutation_moyenne": cfg.mutation_o,
+                "arrivee_meilleur_pct": round(100 * float(st["arrived"][:, 0].float().mean()), 1),
+                "collision_meilleur_pct": round(100 * float(st["crashed"][:, 0].float().mean()), 1)}
+        self._garder_lot = M["pos"] < len(M["poids"])
+        if not self._garder_lot:
+            # Fin du tour : toutes les retouches gagnantes ensemble, vérifiées sur le même lot ;
+            # sinon seulement la meilleure moitié ; sinon on garde le centre.
+            pos = M["gain"] > 0
+            essais = [centre]
+            for part in (1.0, 0.5, 0.25):
+                if not pos.any():
+                    break
+                seuil = torch.quantile(M["gain"][pos], 1 - part) if part < 1 else 0.0
+                garde = pos & (M["gain"] >= seuil)
+                c = centre.clone()
+                c[M["idx"][garde]] += cfg.mutation_o * M["meilleur_signe"][garde]
+                essais.append(c)
+            f2, _, _, _, _ = self.evaluer(torch.stack(essais), problemes)
+            choix = int(torch.argmax(f2))
+            info.update(tour_fini=True, retouches=int(pos.sum()), note_avant=round(float(f2[0]), 2),
+                        note_apres=round(float(f2[choix]), 2), applique=["aucune", "toutes", "meilleure moitié", "meilleur quart"][choix])
+            centre = essais[choix]
+            self._mut = None
+        self.pop = centre[None].repeat(P, 1)
+        self.sigma = torch.full((P,), cfg.mutation_o, device=self.device)
+        return info
+
     def valider(self, genes=None):
         """Note du meilleur individu (l'élite n°1) sur la carte d'évaluation, jamais vue."""
         if self._eval is None:
@@ -306,7 +382,7 @@ class Entraineur:
         pbs, restants = None, 0
         while time.time() < fin_epoch and not os.path.exists(arret):
             t0 = time.time()
-            if restants <= 0:
+            if restants <= 0 and not getattr(self, "_garder_lot", False):
                 # Nouveau lot d'exercices (en évolution, gardé pendant N passages)
                 pbs = fut.result()
                 fut = pool.submit(next_batch)  # le lot suivant se prépare pendant le calcul

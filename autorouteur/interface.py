@@ -191,6 +191,12 @@ def construire_etapes(p, essais, donnees, biblio=None):
     if not NOM_OK.match(nom):
         raise ValueError("Nom d'essai invalide : lettres, chiffres, tirets, points et soulignés seulement.")
     mode = p.get("mode")
+    if mode in ("evolution", "mutation"):
+        # Évolution et mutation : la génétique avec cette sélection (affinage d'un modèle)
+        p = dict(p, selection=mode)
+        mode = "genetique"
+    elif mode == "genetique":
+        p = dict(p, selection="croisement")
     depart = None
     if p.get("depart"):
         depart, vision_depart = modele_de_depart(str(p["depart"]), essais, biblio)
@@ -217,11 +223,16 @@ def construire_etapes(p, essais, donnees, biblio=None):
     for cle, opt, typ in (("population", "--population", int), ("exercices", "--exercices", int),
                           ("mutation", "--mutation", float), ("elite", "--elite", float), ("parents", "--parents", float),
                           ("passages", "--passages", int), ("cible", "--cible", float), ("variation", "--variation", float),
-                          ("variations", "--variations", int)):
+                          ("variations", "--variations", int), ("o", "--o", float)):
         if _f(p.get(cle), typ) is not None:
             gen += [opt, str(_f(p[cle], typ))]
-    if p.get("selection") in ("croisement", "evolution"):
+    if p.get("selection") in ("croisement", "evolution", "mutation"):
         gen += ["--selection", p["selection"]]
+    if p.get("selection") == "mutation" and str(p.get("couches") or "").strip():
+        couches = str(p["couches"]).strip()
+        if not re.match(r"^[A-Za-z0-9_.,]+$", couches):
+            raise ValueError("Couches : noms séparés par des virgules, ex. d2 ou d2,d1")
+        gen += ["--couches", couches]
     imi = []
     for cle, opt, typ in (("exercices_imitation", "--exercices", int), ("taux", "--taux", float),
                           ("dagger", "--dagger", float)):
@@ -282,7 +293,8 @@ def etapes_reprise(dossier, p, donnees):
         for opt, cle in (("--population", "population"), ("--exercices", "exercices_par_generation"),
                          ("--mutation", "mutation_initiale"), ("--elite", "part_elite"), ("--parents", "part_parents"),
                          ("--selection", "selection"), ("--passages", "passages"), ("--cible", "cible_pct"),
-                         ("--variation", "variation"), ("--variations", "variations")):
+                         ("--variation", "variation"), ("--variations", "variations"), ("--o", "mutation_o"),
+                         ("--couches", "couches_mutation")):
             if c.get(cle) is not None:
                 argv += [opt, str(c[cle])]
         if c.get("depart"):
