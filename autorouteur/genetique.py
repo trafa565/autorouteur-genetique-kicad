@@ -1,13 +1,19 @@
 """Entraînement par algorithme génétique.
 
 À chaque génération :
-1. on tire au hasard un lot d'exercices (avec retrait aléatoire de pistes remplacées par le chevelu) ;
+1. on prend un lot d'exercices : une partie fixe (toujours les mêmes, pour que le classement
+   d'une génération à l'autre ne dépende pas seulement du tirage) et le reste tiré au hasard
+   (avec retrait aléatoire de pistes remplacées par le chevelu) ;
 2. chaque individu de la population route tous les exercices du lot ;
 3. chaque individu reçoit la moyenne de ses notes (0 à 100) ;
 4. les meilleurs (élite) sont gardés tels quels ;
 5. les autres places sont remplies par des enfants : deux parents tirés parmi les meilleurs,
    croisement couche par couche, puis mutation (petit bruit aléatoire sur les poids).
    Chaque individu porte sa propre force de mutation, qui évolue elle aussi.
+
+En mode hybride, une copie intacte du modèle de départ reste toujours dans la population, et
+si la note sur la carte d'évaluation ne fait plus de record pendant `retour_apres` générations
+en restant nettement en dessous, on repart du meilleur modèle évalué.
 
 Tout l'état (population, historique) est sauvegardé régulièrement : l'entraînement
 reprend là où il s'était arrêté.
@@ -28,7 +34,10 @@ from . import donnees, reseau, simulateur as sim
 @dataclass
 class Config:
     population: int = 128
-    exercices_par_generation: int = 24
+    exercices_par_generation: int = 64     # pistes notées à chaque génération (24 avant : trop bruité)
+    exercices_fixes: int = 16              # dont celles-ci, toujours les mêmes : un classement plus stable
+    garder_depart: bool = True             # mode hybride : une copie intacte du modèle de départ reste dans la population
+    retour_apres: int = 100                # générations sans record avant de revenir au meilleur modèle (0 = jamais)
     part_elite: float = 0.06
     part_parents: float = 0.25
     mutation_initiale: float = 0.02
@@ -54,6 +63,7 @@ class Etat:
     generation: int = 0
     historique: list = field(default_factory=list)
     meilleure_validation: float = -1.0
+    derniere_amelioration: int = 0      # génération du dernier record (ou du dernier retour au meilleur)
     reference_instinct: float = None
     temps_total_s: float = 0.0
 
@@ -83,6 +93,12 @@ class Entraineur:
                 self.pop = reseau.init_population(P, self.device, self.gen_torch)
             self.sigma = torch.full((P,), self.cfg.mutation_initiale, device=self.device)
         self._eval = None
+        self._fixes = None
+        # Le modèle de départ, gardé intact dans la population à chaque génération
+        self.ancre = None
+        if self.cfg.depart and self.cfg.garder_depart:
+            g0, _ = donnees.charger_modele(self.cfg.depart, self.device)
+            self.ancre = g0.reshape(-1).float()
 
     # --------------------------------------------------------------- sauvegarde
     def chemin(self, nom):
@@ -156,6 +172,11 @@ class Entraineur:
         new_sigma.append(sig)
         self.pop = torch.cat(new)
         self.sigma = torch.cat(new_sigma)
+        if self.ancre is not None and P > n_elite:
+            # Le dernier enfant est remplacé par le modèle de départ intact : la population ne
+            # peut pas perdre ce qu'elle savait au départ (s'il redevient le meilleur, il redevient élite)
+            self.pop[-1] = self.ancre
+            self.sigma[-1] = cfg.mutation_initiale
 
         return {
             "generation": self.etat.generation,
@@ -212,8 +233,15 @@ class Entraineur:
             os.remove(arret)
         pool = cf.ThreadPoolExecutor(1)
 
+        n_fixes = min(cfg.exercices_fixes, cfg.exercices_par_generation, len(items))
+        if self._fixes is None and n_fixes:
+            # Pistes fixes : tirées une fois (toujours les mêmes pour un essai) et préparées une fois
+            rf = random.Random(cfg.graine + 1)
+            self._fixes = self.d.preparer(rf.sample(items, n_fixes), rf)
+
         def next_batch():
-            return self.d.preparer(self.rng.sample(items, min(cfg.exercices_par_generation, len(items))), self.rng)
+            n = min(cfg.exercices_par_generation - n_fixes, len(items))
+            return (self._fixes or []) + (self.d.preparer(self.rng.sample(items, n), self.rng) if n > 0 else [])
 
         fut = pool.submit(next_batch)
         while time.time() < fin_epoch and not os.path.exists(arret):
@@ -230,10 +258,16 @@ class Entraineur:
                 info["validation"] = None if v is None else round(v, 2)
                 if v is not None and v > self.etat.meilleure_validation:
                     self.etat.meilleure_validation = v
+                    self.etat.derniere_amelioration = self.etat.generation
                     donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.pop[0],
                                           generation=self.etat.generation, validation=v,
                                           mode="hybride" if cfg.depart else "genetique")
                     info["nouveau_record"] = True
+                elif v is not None and self.doit_revenir(v):
+                    self.revenir_au_meilleur()
+                    info["retour_au_meilleur"] = True
+                    journal({"type": "retour", "generation": self.etat.generation, "validation": round(v, 2),
+                             "meilleure": round(self.etat.meilleure_validation, 2)})
             self.etat.historique.append(info)
             journal(dict(info, type="generation"))
             if self.etat.generation % cfg.sauvegarde_tous_les == 0:
@@ -241,6 +275,25 @@ class Entraineur:
         pool.shutdown(wait=False, cancel_futures=True)
         self.validation_finale(journal)
         self.sauver()
+
+    def doit_revenir(self, v):
+        """Vrai si la note d'évaluation n'a plus fait de record depuis `retour_apres` générations
+        et reste nettement sous le meilleur (plus de 1 point)."""
+        r = self.cfg.retour_apres
+        return (r > 0 and os.path.exists(self.chemin("meilleur_modele.pt"))
+                and self.etat.generation - self.etat.derniere_amelioration >= r
+                and v < self.etat.meilleure_validation - 1.0)
+
+    def revenir_au_meilleur(self):
+        """Repart du meilleur modèle évalué : une copie exacte en tête, le reste de la population
+        en petites variations autour de lui."""
+        g, _ = donnees.charger_modele(self.chemin("meilleur_modele.pt"), self.device)
+        P = self.pop.shape[0]
+        s = self.cfg.mutation_initiale / 2
+        self.pop = g.reshape(1, -1).float().repeat(P, 1)
+        self.pop[1:] += s * torch.randn(self.pop[1:].shape, device=self.device, generator=self.gen_torch)
+        self.sigma = torch.full((P,), s, device=self.device)
+        self.etat.derniere_amelioration = self.etat.generation
 
     def validation_finale(self, journal=print):
         """En fin de session : si la dernière génération n'a pas été évaluée, on l'évalue, pour
