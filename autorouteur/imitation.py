@@ -38,6 +38,8 @@ class ConfigImitation:
     taux_affinage: float = 1e-4      # taux de départ quand on part d'un modèle déjà entraîné (1e-3 l'abîme)
     cibles_douces: bool = True       # les longueurs qui suivent aussi votre tracé ne comptent pas comme des fautes
     poids_via: float = 4.0           # l'erreur sur un via compte ce nombre de fois (les vias sont rares)
+    poids_interdit: float = 1.0      # pénalité sur la probabilité que le réseau donne aux actions interdites
+                                     # (avant le masque) : -log(1 - p_interdite), ce nombre de fois
     dagger_mode: str = "courbe"      # « courbe » : démarre quand la précision plafonne ; « fixe » : au lot dagger_debut
     dagger_max: float = 0.6          # part maximale des pas joués par le réseau lui-même
     dagger_debut: int = 200          # mode fixe : lot où le réseau commence à jouer ses propres choix
@@ -158,7 +160,7 @@ class Imitateur:
         lot = sim.Lot(problemes, self.device)
         prof = Professeur(lot, 1)
         st = lot.initial(1)
-        total, justes, justes_eq, perte_totale, poids_total = 0, 0, 0, 0.0, 0.0
+        total, justes, justes_eq, perte_totale, poids_total, interdits = 0, 0, 0, 0.0, 0.0, 0
         if apprendre:
             self.opt.zero_grad()
         for _ in range(lot.max_steps):
@@ -170,9 +172,14 @@ class Imitateur:
             actif = st["alive"] & ~st["finish"] & (a_prof >= 0)
             with torch.set_grad_enabled(apprendre):
                 vues, scal = lot.observe(st)
-                logits = reseau.forward(self.genes, vues, scal).masked_fill(~masque, -1e9)
+                brut = reseau.forward(self.genes, vues, scal)        # scores AVANT le masque
+                logits = brut.masked_fill(~masque, -1e9)
                 n = int(actif.sum())
                 if n:
+                    # Décisions interdites : probabilité que le réseau leur donne avant le masque
+                    p_int = (F.softmax(brut[actif], -1) * (~masque[actif]).float()).sum(-1)
+                    pen_int = -torch.log((1 - p_int).clamp_min(1e-6))
+                    interdits += int((~masque[actif].gather(-1, brut[actif].argmax(-1)[:, None])[:, 0]).sum())
                     if c.cibles_douces:
                         cib = prof.cibles[actif]
                     else:
@@ -181,7 +188,7 @@ class Imitateur:
                     # Les vias sont rares : leur erreur compte poids_via fois
                     w = 1 + (c.poids_via - 1) * (cib[:, sim.NB_MOUVEMENTS:].sum(-1) > 0.5).float()
                     if apprendre:
-                        (ce * w).sum().backward()
+                        (ce * w + c.poids_interdit * pen_int * w).sum().backward()
                     perte_totale += float(ce.detach().sum())
                     poids_total += float(w.sum())
                     choix = logits.argmax(-1)[actif]
@@ -199,6 +206,7 @@ class Imitateur:
             self.opt.step()
         if not total:
             return None, None, None
+        self.dernier_interdit_pct = 100.0 * interdits / total
         return perte_totale / total, 100.0 * justes / total, 100.0 * justes_eq / total
 
     # --------------------------------------------------------------- évaluation
@@ -208,12 +216,14 @@ class Imitateur:
         if not self._eval:
             return None, None, None, None
         note, arrivee, _ = donnees.evaluer(self.genes.detach(), self._eval, self.device)
-        pr, pq = [], []
+        pr, pq, pi = [], [], []
         for k in range(0, len(self._eval), 16):
             _, p, q = self.passe(self._eval[k:k + 16], apprendre=False)
             if p is not None:
                 pr.append(p)
                 pq.append(q)
+                pi.append(self.dernier_interdit_pct)
+        self.interdit_eval_pct = sum(pi) / len(pi) if pi else None
         moy = lambda v: sum(v) / len(v) if v else None
         return note, arrivee, moy(pr), moy(pq)
 
@@ -250,13 +260,15 @@ class Imitateur:
                     "perte": None if perte is None else round(perte, 4),
                     "precision_pct": None if precision is None else round(precision, 1),
                     "precision_equiv_pct": None if precision_eq is None else round(precision_eq, 1),
+                    "interdit_pct": None if precision is None else round(self.dernier_interdit_pct, 1),
                     "dagger": round(beta, 2), "taux": round(lr, 6), "duree_s": round(dt, 2)}
             if self.etat.iteration % cfg.evaluation_tous_les == 0:
                 note, arrivee, prec_eval, prec_eval_eq = self.evaluer()
                 info.update(validation=None if note is None else round(note, 2),
                             arrivee_pct=None if arrivee is None else round(arrivee, 1),
                             precision_eval_pct=None if prec_eval is None else round(prec_eval, 1),
-                            precision_eval_equiv_pct=None if prec_eval_eq is None else round(prec_eval_eq, 1))
+                            precision_eval_equiv_pct=None if prec_eval_eq is None else round(prec_eval_eq, 1),
+                            interdit_eval_pct=None if self.interdit_eval_pct is None else round(self.interdit_eval_pct, 1))
                 if note is not None and note > self.etat.meilleure_evaluation:
                     self.etat.meilleure_evaluation = note
                     donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.genes, iteration=self.etat.iteration,

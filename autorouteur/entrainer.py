@@ -35,6 +35,8 @@ def parser():
                          "ou mutation (chaque poids retouché de +o puis -o, gains positifs appliqués ensemble)")
     ap.add_argument("--o", type=float, dest="mutation_o", help="mutation : taille de la retouche o (défaut 0,02)")
     ap.add_argument("--couches", help="mutation : couches retouchées, ex. d2 (sortie, défaut) ou d2,d1")
+    ap.add_argument("--penalite-interdit", type=float, help="points retirés de la note de sélection si 100 %% des pas "
+                                                            "voulaient une action interdite (défaut 50, 0 = aucune)")
     ap.add_argument("--passages", type=int, help="évolution : N, générations sur le même lot d'exercices (défaut 1)")
     ap.add_argument("--cible", type=float, help="évolution : %%target, note à dépasser pour garder une variation "
                                                  "(défaut : la note du modèle central sur le lot)")
@@ -55,7 +57,7 @@ def main(argv=None):
                       ("vision", args.vision), ("depart", args.depart), ("selection", args.selection),
                       ("passages", args.passages), ("cible_pct", args.cible), ("variation", args.variation),
                       ("variations", args.variations), ("mutation_o", args.mutation_o),
-                      ("couches_mutation", args.couches)):
+                      ("couches_mutation", args.couches), ("penalite_interdit", args.penalite_interdit)):
         if val is not None:
             setattr(cfg, attr, val)
     cfg.carte_evaluation = args.carte_evaluation

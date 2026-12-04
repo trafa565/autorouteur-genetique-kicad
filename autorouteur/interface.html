@@ -376,6 +376,8 @@ async function majEssai() {
     e.depart != null ? ["Note au départ", fr(e.depart)] : null,
     [imi ? "Lots" : "Générations", e.iteration ?? 0], ["Temps de calcul", fr(e.heures, 2) + " h"],
     [imi ? "Précision (dernier lot)" : "Arrivées (meilleur)", imi ? fr(derniere.precision_pct) + " %" : fr(derniere.arrivee_meilleur_pct, 0) + " %"],
+    (() => { const v = m.filter(x => x.interdit_eval_pct != null).at(-1); return v ? ["1er choix interdit (évaluation)", fr(v.interdit_eval_pct) + " %"] : null; })(),
+    (derniere.interdit_pct ?? derniere.interdit_centre_pct) != null ? ["1er choix interdit (dernier pas d'entraînement)", fr(derniere.interdit_pct ?? derniere.interdit_centre_pct) + " %"] : null,
   ].filter(Boolean).map(([a, b]) => `<div><b>${b}</b><span>${a}</span></div>`).join("")
     + (t?.erreur ? `<div class="erreur" style="flex-basis:100%">${esc(t.erreur)}</div>` : "");
   $("#e_reglages").textContent = `Vision ${c.vision || "?"} · carte d'évaluation ${c.carte_evaluation || "auto"} · pistes ≤ ${c.longueur_max_mm ?? "?"} mm · `

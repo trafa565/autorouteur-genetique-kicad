@@ -278,7 +278,7 @@ def etapes_reprise(dossier, p, donnees):
         argv += ["--appareil", p["appareil"]]
     if mode == "imitation":
         for opt, cle in (("--exercices", "exercices_par_lot"), ("--taux", "taux_apprentissage"), ("--dagger", "dagger_max"),
-                         ("--poids-via", "poids_via")):
+                         ("--poids-via", "poids_via"), ("--poids-interdit", "poids_interdit")):
             if c.get(cle) is not None:
                 argv += [opt, str(c[cle])]
         # Un essai créé avant ces options les reprend dans leur ancien comportement
@@ -294,7 +294,7 @@ def etapes_reprise(dossier, p, donnees):
                          ("--mutation", "mutation_initiale"), ("--elite", "part_elite"), ("--parents", "part_parents"),
                          ("--selection", "selection"), ("--passages", "passages"), ("--cible", "cible_pct"),
                          ("--variation", "variation"), ("--variations", "variations"), ("--o", "mutation_o"),
-                         ("--couches", "couches_mutation")):
+                         ("--couches", "couches_mutation"), ("--penalite-interdit", "penalite_interdit")):
             if c.get(cle) is not None:
                 argv += [opt, str(c[cle])]
         if c.get("depart"):

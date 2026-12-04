@@ -929,6 +929,8 @@ class Lot:
             "finish": torch.zeros((E, P), dtype=torch.bool, device=d),
             "arrived": torch.zeros((E, P), dtype=torch.bool, device=d),
             "crashed": torch.zeros((E, P), dtype=torch.bool, device=d),
+            "n_pas": torch.zeros((E, P), device=d),          # pas joués
+            "n_interdits": torch.zeros((E, P), device=d),    # dont le 1er choix du réseau (avant masque) était interdit
         }
 
     def step(self, st, action):
@@ -1078,6 +1080,12 @@ def rollout(lot, policy, P, rappel=None):
             actions.append(policy(vues, scal, mask[:, p0:p1], p0, p1))
         action = torch.cat(actions, 1)
         was_alive = st["alive"].clone()
+        interdits = getattr(policy, "interdits", None)
+        if interdits:
+            actif = (st["alive"] & ~st["finish"]).float()
+            st["n_pas"] += actif
+            st["n_interdits"] += torch.cat(interdits, 1).float() * actif
+            interdits.clear()
         lot.step(st, action)
         traces_pos.append(st["pos"].clone())
         traces_slot.append(st["slot"].clone())
@@ -1104,7 +1112,12 @@ REGLAGES_NOTE = {
 SOUS_POINTS_NOTE = 8   # points de contrôle de la note sur chaque segment proposé
 
 
-def noter_lot(lot, st, trace, r=REGLAGES_NOTE):
+def taux_interdit(st):
+    """Part (0 à 1) des pas où le 1er choix du réseau, avant le masque, était interdit. (E, P)"""
+    return st["n_interdits"] / st["n_pas"].clamp_min(1)
+
+
+def noter_lot(lot, st, trace, r=REGLAGES_NOTE, penalite_interdit=0.0):
     """Même principe que notation.score, mais calculé en lot sur GPU.
 
     Les angles interdits n'ont pas besoin d'être pénalisés : le simulateur les rend impossibles.
@@ -1150,6 +1163,10 @@ def noter_lot(lot, st, trace, r=REGLAGES_NOTE):
         ecarts[e] = ecart
         ress = 100 * torch.exp(-ecart / r["echelle_ressemblance_mm"])
         pen = r["penalite_collision"] * st["crashed"][e].float() + r["penalite_via"] * (st["nvia"][e] - lot.ref_vias[e]).abs()
+        if penalite_interdit:
+            # Entraînement seulement : points retirés pour chaque pas où le réseau voulait une action
+            # interdite (le masque l'a bloquée, mais c'était une mauvaise décision)
+            pen = pen + penalite_interdit * taux_interdit(st)[e]
         note = (ress - pen).clamp_min(0)
         notes[e] = torch.where(st["arrived"][e], note, note * r["facteur_non_arrivee"])
     return notes, ecarts

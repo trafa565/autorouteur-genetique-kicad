@@ -66,6 +66,8 @@ class Config:
     # qui améliorent la note sont appliquées ensemble, et gardées seulement si l'ensemble fait mieux.
     mutation_o: float = 0.02            # o : taille de la retouche
     couches_mutation: str = "d2"        # couches retouchées : noms séparés par des virgules (d2 = sortie, d1, v0...)
+    penalite_interdit: float = 50.0     # points retirés de la note de sélection si 100 % des pas voulaient une
+                                        # action interdite (le masque bloque, mais c'est une mauvaise décision)
 
 
 # Les données (chargement, carte d'évaluation, augmentation) sont communes aux deux modes
@@ -156,7 +158,8 @@ class Entraineur:
         with torch.no_grad():
             lot = sim.Lot(problemes, self.device)
             st, trace = sim.rollout(lot, reseau.politique(genes), genes.shape[0])
-            notes, _ = sim.noter_lot(lot, st, trace)
+            notes, _ = sim.noter_lot(lot, st, trace, penalite_interdit=self.cfg.penalite_interdit)
+        self._interdit = sim.taux_interdit(st).mean(0) * 100           # (P,) en %
         return notes.mean(0), notes, st, trace, lot
 
     # --------------------------------------------------------------- une génération
@@ -330,6 +333,7 @@ class Entraineur:
             return None
         genes = self.pop[:1] if genes is None else genes
         note, _, _ = donnees.evaluer(genes, self._eval, self.device)
+        self.interdit_eval = donnees.dernier_interdit_pct
         return note
 
     def reference_instinct(self):
@@ -393,9 +397,14 @@ class Entraineur:
             dt = time.time() - t0
             self.etat.temps_total_s += dt
             info["duree_s"] = round(dt, 2)
+            if getattr(self, "_interdit", None) is not None:
+                info["interdit_moyen_pct"] = round(float(self._interdit.mean()), 1)
+                info["interdit_centre_pct"] = round(float(self._interdit[0]), 1)
             if self.etat.generation % cfg.validation_tous_les == 0:
                 v = self.valider()
                 info["validation"] = None if v is None else round(v, 2)
+                if getattr(self, "interdit_eval", None) is not None:
+                    info["interdit_eval_pct"] = round(self.interdit_eval, 1)
                 if v is not None and v > self.etat.meilleure_validation:
                     self.etat.meilleure_validation = v
                     self.etat.derniere_amelioration = self.etat.generation

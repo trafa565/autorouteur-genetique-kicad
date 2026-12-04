@@ -159,8 +159,10 @@ def evaluer(genes, problemes, device, bloc=16):
     """Note moyenne (0 à 100) d'un réseau (genes : vecteur ou (1, N)) sur des problèmes.
 
     Renvoie (note moyenne, taux d'arrivée en %, liste des tracés proposés)."""
+    global dernier_interdit_pct
     genes = genes.reshape(1, -1).to(device)
     notes, arrivees, traces = [], [], []
+    n_int, n_pas = 0.0, 0.0
     with torch.no_grad():
         for k in range(0, len(problemes), bloc):
             pbs = problemes[k:k + bloc]
@@ -168,6 +170,8 @@ def evaluer(genes, problemes, device, bloc=16):
             st, tr = sim.rollout(lot, reseau.politique(genes), 1)
             n, _ = sim.noter_lot(lot, st, tr)
             notes += n[:, 0].tolist()
+            n_int += float(st["n_interdits"].sum())
+            n_pas += float(st["n_pas"].sum())
             arrivees += st["arrived"][:, 0].tolist()
             for e in range(len(pbs)):
                 traces.append({"pos": tr["pos"][e, 0][tr["valid"][e, 0]].cpu().tolist(),
@@ -175,7 +179,12 @@ def evaluer(genes, problemes, device, bloc=16):
                                "note": n[e, 0].item(), "arrive": bool(st["arrived"][e, 0])})
     if not notes:
         return None, None, []
+    dernier_interdit_pct = 100.0 * n_int / max(1.0, n_pas)
     return sum(notes) / len(notes), 100.0 * sum(arrivees) / len(arrivees), traces
+
+
+# Part des pas où le 1er choix du réseau (avant le masque) était interdit, lors du dernier evaluer()
+dernier_interdit_pct = None
 
 
 def genes_instinct(device="cpu"):

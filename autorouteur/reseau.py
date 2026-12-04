@@ -152,6 +152,10 @@ def politique(genes):
     """Renvoie une fonction de décision utilisable par simulateur.rollout."""
     def choisir(vues, scal, masque, p0=0, p1=None):
         with torch.autocast("cuda", dtype=torch.float16, enabled=DEMI_PRECISION and genes.is_cuda):
-            logits = forward(genes[p0:p1], vues, scal)
-        return logits.float().masked_fill(~masque, -1e9).argmax(-1)
+            logits = forward(genes[p0:p1], vues, scal).float()
+        # Premier choix du réseau AVANT le masque : était-il interdit ? (lu par simulateur.rollout)
+        brut = logits.argmax(-1)
+        choisir.interdits.append(~masque.gather(-1, brut[..., None])[..., 0])
+        return logits.masked_fill(~masque, -1e9).argmax(-1)
+    choisir.interdits = []
     return choisir
