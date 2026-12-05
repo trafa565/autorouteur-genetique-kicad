@@ -153,14 +153,27 @@ class Entraineur:
         return True
 
     # --------------------------------------------------------------- évaluation
+    BLOC_EXERCICES = 128     # au-delà, les exercices sont routés par blocs (mémoire GPU)
+
     def evaluer(self, genes, problemes):
-        """Notes moyennes (P,) de chaque individu sur une liste de problèmes."""
+        """Notes moyennes (P,) de chaque individu sur une liste de problèmes.
+        Renvoie (moyennes, notes (E, P), st réduit à arrived / crashed, None, None)."""
+        B = self.BLOC_EXERCICES
+        notes_l, arr, cra, n_int, n_pas = [], [], [], 0, 0
         with torch.no_grad():
-            lot = sim.Lot(problemes, self.device)
-            st, trace = sim.rollout(lot, reseau.politique(genes), genes.shape[0])
-            notes, _ = sim.noter_lot(lot, st, trace, penalite_interdit=self.cfg.penalite_interdit)
-        self._interdit = sim.taux_interdit(st).mean(0) * 100           # (P,) en %
-        return notes.mean(0), notes, st, trace, lot
+            for k in range(0, len(problemes), B):
+                lot = sim.Lot(problemes[k:k + B], self.device)
+                st, trace = sim.rollout(lot, reseau.politique(genes), genes.shape[0])
+                n, _ = sim.noter_lot(lot, st, trace, penalite_interdit=self.cfg.penalite_interdit)
+                notes_l.append(n)
+                arr.append(st["arrived"])
+                cra.append(st["crashed"])
+                n_int = n_int + sim.taux_interdit(st).sum(0)               # même mesure qu'avant : moyenne
+                n_pas += st["arrived"].shape[0]                            # par exercice
+                del lot, st, trace
+        notes = torch.cat(notes_l)
+        self._interdit = n_int / max(1, n_pas) * 100                       # (P,) en %
+        return notes.mean(0), notes, {"arrived": torch.cat(arr), "crashed": torch.cat(cra)}, None, None
 
     # --------------------------------------------------------------- une génération
     def generation(self, problemes):
