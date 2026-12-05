@@ -40,6 +40,9 @@ class ConfigImitation:
     poids_via: float = 4.0           # l'erreur sur un via compte ce nombre de fois (les vias sont rares)
     poids_interdit: float = 1.0      # pénalité sur la probabilité que le réseau donne aux actions interdites
                                      # (avant le masque) : -log(1 - p_interdite), ce nombre de fois
+    poids_interdit_depart: float = 0.2   # la pénalité démarre à cette valeur et monte jusqu'à poids_interdit
+    rampe_interdit: int = 500            # ... en ce nombre de lots (0 = poids_interdit dès le début).
+                                         # Appliquée d'un coup, elle dérègle un modèle entraîné (banc 2, essai E2)
     dagger_mode: str = "courbe"      # « courbe » : démarre quand la précision plafonne ; « fixe » : au lot dagger_debut
     dagger_max: float = 0.6          # part maximale des pas joués par le réseau lui-même
     dagger_debut: int = 200          # mode fixe : lot où le réseau commence à jouer ses propres choix
@@ -153,6 +156,13 @@ class Imitateur:
         bas = min(c.taux_min, haut / 20)
         return bas + 0.5 * (haut - bas) * (1 + math.cos(math.pi * f))
 
+    def poids_interdit_actuel(self):
+        c = self.cfg
+        if c.rampe_interdit <= 0 or c.poids_interdit_depart is None:
+            return c.poids_interdit
+        k = min(1.0, self.etat.iteration / c.rampe_interdit)
+        return c.poids_interdit_depart + (c.poids_interdit - c.poids_interdit_depart) * k
+
     def passe(self, problemes, apprendre=True, beta=0.0):
         """Déroule les exercices avec le professeur. Renvoie (perte moyenne, précision exacte en %,
         précision en % en comptant juste toute longueur qui suit aussi votre tracé)."""
@@ -188,7 +198,7 @@ class Imitateur:
                     # Les vias sont rares : leur erreur compte poids_via fois
                     w = 1 + (c.poids_via - 1) * (cib[:, sim.NB_MOUVEMENTS:].sum(-1) > 0.5).float()
                     if apprendre:
-                        (ce * w + c.poids_interdit * pen_int * w).sum().backward()
+                        (ce * w + self.poids_interdit_actuel() * pen_int * w).sum().backward()
                     perte_totale += float(ce.detach().sum())
                     poids_total += float(w.sum())
                     choix = logits.argmax(-1)[actif]
@@ -215,7 +225,8 @@ class Imitateur:
             self._eval = self.d.problemes_evaluation()
         if not self._eval:
             return None, None, None, None
-        note, arrivee, _ = donnees.evaluer(self.genes.detach(), self._eval, self.device)
+        note, arrivee, _ = donnees.evaluer(self.genes.detach(), self._eval, self.device, cles=self.d.eval_cles)
+        self.par_carte = donnees.dernier_par_carte
         pr, pq, pi = [], [], []
         for k in range(0, len(self._eval), 16):
             _, p, q = self.passe(self._eval[k:k + 16], apprendre=False)
@@ -261,7 +272,8 @@ class Imitateur:
                     "precision_pct": None if precision is None else round(precision, 1),
                     "precision_equiv_pct": None if precision_eq is None else round(precision_eq, 1),
                     "interdit_pct": None if precision is None else round(self.dernier_interdit_pct, 1),
-                    "dagger": round(beta, 2), "taux": round(lr, 6), "duree_s": round(dt, 2)}
+                    "dagger": round(beta, 2), "taux": round(lr, 6), "poids_interdit": round(self.poids_interdit_actuel(), 3),
+                    "duree_s": round(dt, 2)}
             if self.etat.iteration % cfg.evaluation_tous_les == 0:
                 note, arrivee, prec_eval, prec_eval_eq = self.evaluer()
                 info.update(validation=None if note is None else round(note, 2),
@@ -269,6 +281,8 @@ class Imitateur:
                             precision_eval_pct=None if prec_eval is None else round(prec_eval, 1),
                             precision_eval_equiv_pct=None if prec_eval_eq is None else round(prec_eval_eq, 1),
                             interdit_eval_pct=None if self.interdit_eval_pct is None else round(self.interdit_eval_pct, 1))
+                if self.par_carte:
+                    info["validation_cartes"] = self.par_carte
                 if note is not None and note > self.etat.meilleure_evaluation:
                     self.etat.meilleure_evaluation = note
                     donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.genes, iteration=self.etat.iteration,

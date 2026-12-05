@@ -107,17 +107,24 @@ class Donnees:
             # Par défaut : la carte de taille moyenne (médiane du nombre d'exercices)
             tri = sorted(compte, key=lambda k: (compte[k], k))
             carte_evaluation = tri[len(tri) // 2] if len(tri) > 1 else None
-        elif carte_evaluation not in self.boards:
-            raise ValueError(f"Carte d'évaluation inconnue : {carte_evaluation}. Cartes : {', '.join(self.boards)}")
-        self.carte_evaluation = carte_evaluation
+        # Plusieurs cartes gardées de côté possibles : « EDV2,LMA,Chargeur30W »
+        self.cartes_evaluation = [c.strip() for c in (carte_evaluation or "").split(",") if c.strip()]
+        for c in self.cartes_evaluation:
+            if c not in self.boards:
+                raise ValueError(f"Carte d'évaluation inconnue : {c}. Cartes : {', '.join(self.boards)}")
+        self.carte_evaluation = ",".join(self.cartes_evaluation) or None
         self.train, self.eval = [], []
         for k, v in self.exos.items():
             for e in v:
                 if ok(e):
-                    (self.eval if k == carte_evaluation else self.train).append((k, e["index"]))
-        # Échantillon d'évaluation fixe (128 au plus) pour garder des mesures rapides et comparables
-        rng = random.Random(4321)
-        self.eval_fixe = sorted(rng.sample(self.eval, min(128, len(self.eval))))
+                    (self.eval if k in self.cartes_evaluation else self.train).append((k, e["index"]))
+        # Échantillon d'évaluation fixe (128 au plus par carte) pour garder des mesures rapides et comparables.
+        # Pour une seule carte, même tirage qu'avant (notes comparables aux anciens essais).
+        self.eval_fixe = []
+        for c in self.cartes_evaluation:
+            ev = [x for x in self.eval if x[0] == c]
+            self.eval_fixe += sorted(random.Random(4321).sample(ev, min(128, len(ev))))
+        self.eval_cles = [k for k, _ in self.eval_fixe]
         self._loaded = {}
         self._variantes = {}
 
@@ -155,11 +162,13 @@ class Donnees:
 
 # ===================================================================== évaluation commune
 
-def evaluer(genes, problemes, device, bloc=16):
+def evaluer(genes, problemes, device, bloc=16, cles=None):
     """Note moyenne (0 à 100) d'un réseau (genes : vecteur ou (1, N)) sur des problèmes.
+    Avec cles (la carte de chaque problème) et plusieurs cartes, la note est la moyenne des notes
+    par carte (chaque carte compte autant), et dernier_par_carte garde le détail.
 
     Renvoie (note moyenne, taux d'arrivée en %, liste des tracés proposés)."""
-    global dernier_interdit_pct
+    global dernier_interdit_pct, dernier_par_carte
     genes = genes.reshape(1, -1).to(device)
     notes, arrivees, traces = [], [], []
     n_int, n_pas = 0.0, 0.0
@@ -180,11 +189,22 @@ def evaluer(genes, problemes, device, bloc=16):
     if not notes:
         return None, None, []
     dernier_interdit_pct = 100.0 * n_int / max(1.0, n_pas)
+    dernier_par_carte = None
+    if cles is not None and len(cles) == len(notes) and len(set(cles)) > 1:
+        par = {}
+        for c, n, a in zip(cles, notes, arrivees):
+            par.setdefault(c, []).append((n, a))
+        dernier_par_carte = {c: {"note": round(sum(x[0] for x in v) / len(v), 2),
+                                 "arrivee_pct": round(100.0 * sum(x[1] for x in v) / len(v), 1)} for c, v in par.items()}
+        return (sum(v["note"] for v in dernier_par_carte.values()) / len(dernier_par_carte),
+                sum(v["arrivee_pct"] for v in dernier_par_carte.values()) / len(dernier_par_carte), traces)
     return sum(notes) / len(notes), 100.0 * sum(arrivees) / len(arrivees), traces
 
 
 # Part des pas où le 1er choix du réseau (avant le masque) était interdit, lors du dernier evaluer()
 dernier_interdit_pct = None
+# Détail par carte du dernier evaluer() sur plusieurs cartes ({carte: {note, arrivee_pct}}), sinon None
+dernier_par_carte = None
 
 
 def genes_instinct(device="cpu"):

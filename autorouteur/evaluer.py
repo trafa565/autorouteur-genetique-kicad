@@ -66,18 +66,25 @@ def comparer(modele, dossier_donnees="donnees", carte_evaluation="auto", longueu
     genes, infos = donnees.charger_modele(modele, device)          # fixe aussi la vision
     d = donnees.Donnees(dossier_donnees, carte_evaluation, longueur_max_mm, augmentation=False)
     pbs = d.problemes_evaluation()
-    note, arrivee, traces = donnees.evaluer(genes, pbs, device)
-    instinct, _, _ = donnees.evaluer(donnees.genes_instinct(device), pbs, device)
-    board = d.board(d.carte_evaluation)
-    exos = d.exercices(d.carte_evaluation)
+    note, arrivee, traces = donnees.evaluer(genes, pbs, device, cles=d.eval_cles)
+    par_carte = donnees.dernier_par_carte
+    instinct, _, _ = donnees.evaluer(donnees.genes_instinct(device), pbs, device, cles=d.eval_cles)
+    instinct_par_carte = donnees.dernier_par_carte
+    # Plusieurs cartes d'évaluation : l'aperçu montre la première, la note couvre toutes
+    premiere = d.cartes_evaluation[0]
+    board = d.board(premiere)
+    exos = d.exercices(premiere)
     liste = []
     for (key, i), tr in zip(d.eval_fixe, traces):
+        if key != premiere:
+            continue
         ex = exos[i]
         liste.append({"index": i, "net": ex.get("net_name", ""), "longueur": round(ex["length"], 2), "largeur": ex["width"],
                       "reference": ex["path"], "propose": _chemin_vers_couches(tr, board.copper_layers),
                       "note": round(tr["note"], 1), "arrive": tr["arrive"],
                       "segments": ex.get("segment_ids", []), "vias": ex.get("via_ids", [])})
     return {"carte": d.carte_evaluation, "note": note, "arrivee_pct": arrivee, "instinct": instinct,
+            "par_carte": par_carte, "instinct_par_carte": instinct_par_carte,
             "vision": sim.VISION, "infos": {k: v for k, v in infos.items() if k not in ("genes",)},
             "plateau": plateau(board), "exercices": liste}
 
@@ -213,7 +220,8 @@ def main(argv=None):
             print(f"{e:40s} {err}")
             continue
         instinct = r["instinct"]
-        print(f"{e:40s} {str(r['infos'].get('mode', '?')):10s} {r['vision']:10s} {r['note']:6.1f} {r['arrivee_pct']:8.1f}%")
+        print(f"{e:40s} {str(r['infos'].get('mode', '?')):10s} {r['vision']:10s} {r['note']:6.1f} {r['arrivee_pct']:8.1f}%"
+              + ("".join(f"   {c} {v['note']:.1f}" for c, v in r["par_carte"].items()) if r.get("par_carte") else ""))
     if instinct is not None:
         print(f"{'(instinct : aller droit vers la cible)':40s} {'':10s} {'':10s} {instinct:6.1f}")
     return 0

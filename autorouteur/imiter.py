@@ -31,6 +31,8 @@ def parser():
     ap.add_argument("--depart", help="modèle de départ (.pt, même vision), au lieu d'un réseau au hasard")
     ap.add_argument("--poids-via", type=float, help="l'erreur sur un via compte ce nombre de fois (défaut 4)")
     ap.add_argument("--poids-interdit", type=float, help="pénalité sur la probabilité donnée aux actions interdites (défaut 1, 0 = aucune)")
+    ap.add_argument("--poids-interdit-depart", type=float, help="la pénalité des interdits démarre à cette valeur (défaut 0,2)")
+    ap.add_argument("--rampe-interdit", type=int, help="lots pour monter jusqu'à --poids-interdit (défaut 500, 0 = d'un coup)")
     ap.add_argument("--sans-cibles-douces", action="store_true", help="une seule bonne longueur par pas (ancien comportement)")
     ap.add_argument("--dagger-fixe", action="store_true", help="DAgger à partir du lot 200 (ancien comportement) au lieu de « selon la courbe »")
     ap.add_argument("--sans-decroissance", action="store_true", help="taux d'apprentissage constant au lieu de la décroissance cosinus")
@@ -43,7 +45,8 @@ def main(argv=None):
     for attr, val in (("exercices_par_lot", args.exercices), ("taux_apprentissage", args.taux),
                       ("dagger_max", args.dagger), ("longueur_max_mm", args.longueur_max), ("vision", args.vision),
                       ("depart", args.depart), ("poids_via", args.poids_via),
-                      ("poids_interdit", args.poids_interdit)):
+                      ("poids_interdit", args.poids_interdit), ("poids_interdit_depart", args.poids_interdit_depart),
+                      ("rampe_interdit", args.rampe_interdit)):
         if val is not None:
             setattr(cfg, attr, val)
     cfg.carte_evaluation = args.carte_evaluation

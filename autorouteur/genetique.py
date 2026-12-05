@@ -332,8 +332,9 @@ class Entraineur:
         if not self._eval:
             return None
         genes = self.pop[:1] if genes is None else genes
-        note, _, _ = donnees.evaluer(genes, self._eval, self.device)
+        note, _, _ = donnees.evaluer(genes, self._eval, self.device, cles=self.d.eval_cles)
         self.interdit_eval = donnees.dernier_interdit_pct
+        self.par_carte = donnees.dernier_par_carte
         return note
 
     def reference_instinct(self):
@@ -366,7 +367,7 @@ class Entraineur:
                 self.etat.meilleure_validation = v
                 donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.pop[0], generation=0,
                                       validation=v, mode="hybride")
-                journal({"type": "depart", "validation": round(v, 2)})
+                journal({"type": "depart", "validation": round(v, 2), "validation_cartes": self.par_carte})
         arret = self.chemin("ARRETER")
         if os.path.exists(arret):
             os.remove(arret)
@@ -405,6 +406,8 @@ class Entraineur:
                 info["validation"] = None if v is None else round(v, 2)
                 if getattr(self, "interdit_eval", None) is not None:
                     info["interdit_eval_pct"] = round(self.interdit_eval, 1)
+                if getattr(self, "par_carte", None):
+                    info["validation_cartes"] = self.par_carte
                 if v is not None and v > self.etat.meilleure_validation:
                     self.etat.meilleure_validation = v
                     self.etat.derniere_amelioration = self.etat.generation
