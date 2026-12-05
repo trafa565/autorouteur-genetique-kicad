@@ -25,7 +25,7 @@ import time
 import torch
 import torch.nn.functional as F
 
-from . import donnees, reseau, simulateur as sim
+from . import commun, donnees, reseau, simulateur as sim
 from .professeur import Professeur
 
 
@@ -102,18 +102,16 @@ class Imitateur:
         return os.path.join(self.dir, nom)
 
     def sauver(self):
-        tmp = self.chemin("imitation.pt.tmp")
-        torch.save({"genes": self.genes.detach().cpu(), "opt": self.opt.state_dict(), "nb_poids": reseau.nb_poids(),
-                    "vision": sim.VISION, "format_actions": sim.FORMAT_ACTIONS, "config": asdict(self.cfg)}, tmp)
-        os.replace(tmp, self.chemin("imitation.pt"))
-        with open(self.chemin("etat.json"), "w", encoding="utf-8") as f:
-            json.dump(asdict(self.etat), f, indent=1)
+        commun.sauver_torch({"genes": self.genes.detach().cpu(), "opt": self.opt.state_dict(), "nb_poids": reseau.nb_poids(),
+                             "vision": sim.VISION, "format_actions": sim.FORMAT_ACTIONS, "config": asdict(self.cfg)},
+                            self.chemin("imitation.pt"), garder_precedent=True)
+        commun.sauver_json(asdict(self.etat), self.chemin("etat.json"), garder_precedent=True)
 
     def charger(self):
         p = self.chemin("imitation.pt")
         if not os.path.exists(p):
             return False
-        data = torch.load(p, map_location=self.device)
+        data = commun.lire_avec_secours(p, lambda c: torch.load(c, map_location=self.device))
         if data.get("format_actions", 1) != sim.FORMAT_ACTIONS:
             raise SystemExit(f"Impossible de reprendre cet essai : {sim.ANCIEN_FORMAT}")
         if data.get("nb_poids") != reseau.nb_poids() or data.get("vision") != sim.VISION:
@@ -122,8 +120,7 @@ class Imitateur:
         with torch.no_grad():
             self.genes.copy_(data["genes"].to(self.device))
         self.opt.load_state_dict(data["opt"])
-        with open(self.chemin("etat.json"), encoding="utf-8") as f:
-            self.etat = EtatImitation(**json.load(f))
+        self.etat = EtatImitation(**commun.lire_avec_secours(self.chemin("etat.json"), lambda c: json.load(open(c, encoding="utf-8"))))
         return True
 
     # --------------------------------------------------------------- un lot

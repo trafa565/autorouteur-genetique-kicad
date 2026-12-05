@@ -5,6 +5,41 @@ import os
 import time
 
 
+def ecrire_sur(chemin, ecrire, garder_precedent=False):
+    """Écrit un fichier sans risque de le perdre lors d'une coupure de courant : écriture dans un
+    .tmp, données forcées sur le disque (fsync), puis remplacement. Sans fsync, une coupure juste
+    après le remplacement laisse un fichier rempli de zéros (vu le 5 décembre sur imitation.pt).
+    Avec garder_precedent, la version précédente reste en .prec (secours au rechargement)."""
+    tmp = chemin + ".tmp"
+    with open(tmp, "wb") as f:
+        ecrire(f)
+        f.flush()
+        os.fsync(f.fileno())
+    if garder_precedent and os.path.exists(chemin):
+        os.replace(chemin, chemin + ".prec")
+    os.replace(tmp, chemin)
+
+
+def sauver_torch(obj, chemin, garder_precedent=False):
+    import torch
+    ecrire_sur(chemin, lambda f: torch.save(obj, f), garder_precedent)
+
+
+def sauver_json(obj, chemin, garder_precedent=False):
+    ecrire_sur(chemin, lambda f: f.write(json.dumps(obj, indent=1, ensure_ascii=False).encode("utf-8")), garder_precedent)
+
+
+def lire_avec_secours(chemin, lire):
+    """Lit chemin ; s'il est abîmé (coupure de courant), lit la version précédente chemin.prec."""
+    try:
+        return lire(chemin)
+    except Exception as err:
+        if not os.path.exists(chemin + ".prec"):
+            raise
+        print(f"  ! {os.path.basename(chemin)} illisible ({type(err).__name__}) : reprise sur la sauvegarde précédente")
+        return lire(chemin + ".prec")
+
+
 def fin_epoch(duree_min=None, jusqua=None):
     """Heure de fin (secondes depuis 1970) : durée en minutes, ou heure du type « 06:00 »."""
     if jusqua:

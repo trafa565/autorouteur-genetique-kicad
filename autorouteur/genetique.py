@@ -28,7 +28,7 @@ import time
 
 import torch
 
-from . import donnees, reseau, simulateur as sim
+from . import commun, donnees, reseau, simulateur as sim
 
 
 @dataclass
@@ -126,18 +126,16 @@ class Entraineur:
         return os.path.join(self.dir, nom)
 
     def sauver(self):
-        tmp = self.chemin("population.pt.tmp")
-        torch.save({"pop": self.pop.cpu(), "sigma": self.sigma.cpu(), "config": asdict(self.cfg),
-                    "nb_poids": reseau.nb_poids(), "vision": sim.VISION, "format_actions": sim.FORMAT_ACTIONS}, tmp)
-        os.replace(tmp, self.chemin("population.pt"))
-        with open(self.chemin("etat.json"), "w", encoding="utf-8") as f:
-            json.dump(asdict(self.etat), f, indent=1)
+        commun.sauver_torch({"pop": self.pop.cpu(), "sigma": self.sigma.cpu(), "config": asdict(self.cfg),
+                             "nb_poids": reseau.nb_poids(), "vision": sim.VISION, "format_actions": sim.FORMAT_ACTIONS},
+                            self.chemin("population.pt"), garder_precedent=True)
+        commun.sauver_json(asdict(self.etat), self.chemin("etat.json"), garder_precedent=True)
 
     def charger(self):
         p = self.chemin("population.pt")
         if not os.path.exists(p):
             return False
-        data = torch.load(p, map_location=self.device)
+        data = commun.lire_avec_secours(p, lambda c: torch.load(c, map_location=self.device))
         if data.get("format_actions", 1) != sim.FORMAT_ACTIONS:
             # On ne repart pas de zéro en silence : cela écraserait l'ancien essai
             raise SystemExit(f"Impossible de reprendre cet essai : {sim.ANCIEN_FORMAT}")
@@ -148,8 +146,7 @@ class Entraineur:
         if self.pop.shape[0] != self.cfg.population:
             print(f"  ! population sauvegardée de {self.pop.shape[0]} individus : on garde cette taille")
             self.cfg.population = self.pop.shape[0]
-        with open(self.chemin("etat.json"), encoding="utf-8") as f:
-            self.etat = Etat(**json.load(f))
+        self.etat = Etat(**commun.lire_avec_secours(self.chemin("etat.json"), lambda c: json.load(open(c, encoding="utf-8"))))
         return True
 
     # --------------------------------------------------------------- évaluation

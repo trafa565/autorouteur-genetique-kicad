@@ -215,10 +215,9 @@ def genes_instinct(device="cpu"):
 
 
 def sauver_modele(chemin, genes, **infos):
-    tmp = chemin + ".tmp"
-    torch.save(dict(genes=genes.detach().reshape(-1).cpu(), nb_poids=reseau.nb_poids(), vision=sim.VISION,
-                    format_actions=sim.FORMAT_ACTIONS, **infos), tmp)
-    os.replace(tmp, chemin)
+    from . import commun
+    commun.sauver_torch(dict(genes=genes.detach().reshape(-1).cpu(), nb_poids=reseau.nb_poids(), vision=sim.VISION,
+                             format_actions=sim.FORMAT_ACTIONS, **infos), chemin)
 
 
 def charger_modele(chemin, device="cpu"):

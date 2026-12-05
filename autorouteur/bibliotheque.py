@@ -12,7 +12,7 @@ import time
 
 import torch
 
-from . import evaluer, reseau, simulateur as sim
+from . import commun, evaluer, reseau, simulateur as sim
 
 NOM_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 TAILLE_MAX = 200 * 1024 * 1024
@@ -53,9 +53,7 @@ class Bibliotheque:
         dest = self.chemin(nom)
         if os.path.exists(dest) and not ecraser:
             raise ValueError(f"Un modèle « {nom} » existe déjà dans la bibliothèque : choisissez un autre nom.")
-        tmp = dest + ".tmp"
-        torch.save(data, tmp)
-        os.replace(tmp, dest)
+        commun.sauver_torch(data, dest)
         return {"ok": True, "nom": nom}
 
     def sauver_depuis_essai(self, dossier_essai, modele, nom):
