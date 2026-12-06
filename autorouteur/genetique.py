@@ -155,7 +155,8 @@ class Entraineur:
     def evaluer(self, genes, problemes):
         """Notes moyennes (P,) de chaque individu sur une liste de problèmes.
         Renvoie (moyennes, notes (E, P), st réduit à arrived / crashed, None, None)."""
-        B = self.BLOC_EXERCICES
+        # Mémoire GPU ~ exercices x individus : on garde des blocs d'environ 128 x 128
+        B = max(16, self.BLOC_EXERCICES * 128 // max(128, genes.shape[0]))
         notes_l, arr, cra, n_int, n_pas = [], [], [], 0, 0
         with torch.no_grad():
             for k in range(0, len(problemes), B):
