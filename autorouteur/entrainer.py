@@ -44,6 +44,8 @@ def parser():
     ap.add_argument("--variations", type=int, help="évolution : nombre de variations créées par tour (défaut 126)")
     ap.add_argument("--validation-tous-les", type=int, help="générations entre deux notes sur les cartes d'évaluation (défaut 25)")
     ap.add_argument("--retour-apres", type=int, help="générations sans record avant de revenir au meilleur modèle (défaut 100)")
+    ap.add_argument("--marge-record", type=float, help="un record doit battre le précédent d'au moins ce nombre de points (défaut 0)")
+    ap.add_argument("--favoriser-longues", type=float, help="pistes > 5 mm et avec via tirées ce nombre de fois plus souvent (défaut 1)")
     ap.add_argument("--demi-precision", action="store_true",
                     help="convolutions en float16 sur GPU : environ 25 %% plus rapide en vision 3vues_xl, "
                          "sans gain en 3vues ; décisions très légèrement différentes")
@@ -60,7 +62,8 @@ def main(argv=None):
                       ("passages", args.passages), ("cible_pct", args.cible), ("variation", args.variation),
                       ("variations", args.variations), ("mutation_o", args.mutation_o),
                       ("couches_mutation", args.couches), ("penalite_interdit", args.penalite_interdit),
-                      ("validation_tous_les", args.validation_tous_les), ("retour_apres", args.retour_apres)):
+                      ("validation_tous_les", args.validation_tous_les), ("retour_apres", args.retour_apres),
+                      ("marge_record", args.marge_record), ("favoriser_longues", args.favoriser_longues)):
         if val is not None:
             setattr(cfg, attr, val)
     cfg.carte_evaluation = args.carte_evaluation

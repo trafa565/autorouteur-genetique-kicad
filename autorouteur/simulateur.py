@@ -56,6 +56,9 @@ ANCIEN_FORMAT = ("modèle d'un ancien format (avant les longueurs de segment var
 VISIONS = {
     # 3 vues nettes : 8 mm à 0,25 mm, 16 mm à 0,5 mm, 64 mm à 2 mm
     "3vues": {"case": 0.25, "vues": [(32, 0.25), (32, 0.5), (32, 2.0)], "largeur": 1},
+    # Plan « 90 », n°5 : réseau plus grand (2 fois plus de filtres et de neurones) et vue moyenne
+    # élargie à 32 mm à 0,5 mm (64 x 64 cases), pour mieux planifier les pistes longues
+    "3vues_l": {"case": 0.25, "vues": [(32, 0.25), (64, 0.5), (32, 2.0)], "largeur": 2},
     # une seule vue de 64 mm à 0,25 mm (256 x 256 cases)
     "unique_025": {"case": 0.25, "vues": [(256, 0.25)], "largeur": 2},
     # une seule vue de 64 mm à 0,1 mm (640 x 640 cases)

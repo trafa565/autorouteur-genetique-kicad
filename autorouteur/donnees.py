@@ -144,6 +144,19 @@ class Donnees:
         self.board(key, k)
         return self._variantes[(key, k)][1]
 
+    def tirer(self, items, k, rng, favoriser=1.0):
+        """k exercices tirés sans remise. favoriser > 1 : les pistes de plus de 5 mm et celles
+        avec via sont tirées favoriser fois plus souvent (c'est là que se perdent les points)."""
+        k = min(k, len(items))
+        if favoriser <= 1.0:
+            return rng.sample(items, k)
+        def poids(it):
+            e = self.exos[it[0]][it[1]]
+            return favoriser if (e["length"] > 5.0 or len(e.get("via_ids") or []) > 0) else 1.0
+        # Efraimidis-Spirakis : clé u^(1/w), on garde les k plus grandes
+        cles = sorted(((rng.random() ** (1.0 / poids(it)), j) for j, it in enumerate(items)), reverse=True)
+        return [items[j] for _, j in cles[:k]]
+
     def preparer(self, items, rng, chevelu=True, augmenter=None):
         """Problèmes prêts pour le simulateur. Avec augmentation, chaque exercice reçoit
         une variante (rotation / miroir) tirée au hasard."""
@@ -162,13 +175,16 @@ class Donnees:
 
 # ===================================================================== évaluation commune
 
-def evaluer(genes, problemes, device, bloc=16, cles=None):
+def evaluer(genes, problemes, device, bloc=16, cles=None, essais=1):
     """Note moyenne (0 à 100) d'un réseau (genes : vecteur ou (1, N)) sur des problèmes.
     Avec cles (la carte de chaque problème) et plusieurs cartes, la note est la moyenne des notes
     par carte (chaque carte compte autant), et dernier_par_carte garde le détail.
 
+    essais > 1 : plusieurs tracés par piste, on garde celui qui arrive et que le réseau trouve le
+    plus probable (reseau.politique_essais). Sans regarder votre piste : utilisable dans KiCad.
+
     Renvoie (note moyenne, taux d'arrivée en %, liste des tracés proposés)."""
-    global dernier_interdit_pct, dernier_par_carte
+    global dernier_interdit_pct, dernier_par_carte, dernier_par_longueur
     genes = genes.reshape(1, -1).to(device)
     notes, arrivees, traces = [], [], []
     n_int, n_pas = 0.0, 0.0
@@ -176,19 +192,33 @@ def evaluer(genes, problemes, device, bloc=16, cles=None):
         for k in range(0, len(problemes), bloc):
             pbs = problemes[k:k + bloc]
             lot = sim.Lot(pbs, device)
-            st, tr = sim.rollout(lot, reseau.politique(genes), 1)
-            n, _ = sim.noter_lot(lot, st, tr)
-            notes += n[:, 0].tolist()
-            n_int += float(st["n_interdits"].sum())
-            n_pas += float(st["n_pas"].sum())
-            arrivees += st["arrived"][:, 0].tolist()
+            if essais > 1:
+                pol = reseau.politique_essais(genes, essais, graine=k)
+                st, tr = sim.rollout(lot, pol, essais)
+                n, _ = sim.noter_lot(lot, st, tr)
+                ch = reseau.choix_essai(st, pol.logp)
+            else:
+                st, tr = sim.rollout(lot, reseau.politique(genes), 1)
+                n, _ = sim.noter_lot(lot, st, tr)
+                ch = torch.zeros(len(pbs), dtype=torch.long, device=n.device)
+            ar = torch.arange(len(pbs), device=n.device)
+            notes += n[ar, ch].tolist()
+            n_int += float(st["n_interdits"][:, 0].sum())
+            n_pas += float(st["n_pas"][:, 0].sum())
+            arrivees += st["arrived"][ar, ch].tolist()
             for e in range(len(pbs)):
-                traces.append({"pos": tr["pos"][e, 0][tr["valid"][e, 0]].cpu().tolist(),
-                               "slot": tr["slot"][e, 0][tr["valid"][e, 0]].cpu().tolist(),
-                               "note": n[e, 0].item(), "arrive": bool(st["arrived"][e, 0])})
+                c = int(ch[e])
+                traces.append({"pos": tr["pos"][e, c][tr["valid"][e, c]].cpu().tolist(),
+                               "slot": tr["slot"][e, c][tr["valid"][e, c]].cpu().tolist(),
+                               "note": n[e, c].item(), "arrive": bool(st["arrived"][e, c])})
     if not notes:
         return None, None, []
     dernier_interdit_pct = 100.0 * n_int / max(1.0, n_pas)
+    dernier_par_longueur = {}
+    for (a, b) in TRANCHES:
+        v = [n for n, pb in zip(notes, problemes) if a <= pb.ref_length < b]
+        if v:
+            dernier_par_longueur[f"{a}-{b}"] = {"note": round(sum(v) / len(v), 2), "pistes": len(v)}
     dernier_par_carte = None
     if cles is not None and len(cles) == len(notes) and len(set(cles)) > 1:
         par = {}
@@ -205,6 +235,9 @@ def evaluer(genes, problemes, device, bloc=16, cles=None):
 dernier_interdit_pct = None
 # Détail par carte du dernier evaluer() sur plusieurs cartes ({carte: {note, arrivee_pct}}), sinon None
 dernier_par_carte = None
+# Note par tranche de longueur de piste (mm) du dernier evaluer()
+TRANCHES = [(0, 2), (2, 5), (5, 10), (10, 20), (20, 1000)]
+dernier_par_longueur = None
 
 
 def genes_instinct(device="cpu"):

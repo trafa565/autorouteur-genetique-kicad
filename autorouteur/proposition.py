@@ -43,10 +43,12 @@ class Proposeur:
         return b
 
     # ------------------------------------------------------------------ proposition
-    def proposer(self, board, depart, largeur=None, via=None, cible=None, progres=None, intervalle=0.15):
+    def proposer(self, board, depart, largeur=None, via=None, cible=None, progres=None, intervalle=0.15, essais=1):
         """depart : {"x", "y", "couche", "net"} (mm, nom de couche, numéro d'équipotentielle
         de `board`). cible : (x, y, couche) ou None pour la pastille la plus proche de la même
         équipotentielle qui n'est pas encore reliée au départ.
+        essais > 1 : le réseau trace plusieurs variantes (la gloutonne + des tirages selon ses propres
+        préférences) et garde celle qui arrive et qu'il trouve la plus probable (plan « 90 », n°1).
         progres(points) : appelé pendant le calcul, au plus toutes les `intervalle` secondes, avec
         le tracé construit jusque-là [[x, y, couche], ...] (affichage en direct).
         Renvoie {"chemin": [[x, y, couche], ...], "arrive", "cible", "largeur", "duree_ms"}
@@ -94,10 +96,16 @@ class Proposeur:
                     progres(list(points))
                     dernier[0] = time.perf_counter()
         with torch.inference_mode():
-            st, trace = sim.rollout(lot, reseau.politique(self.genes), 1, rappel)
-        chemin = sim.trace_vers_chemin(lot, trace, 0, 0, board.copper_layers)
-        return {"chemin": chemin, "arrive": bool(st["arrived"][0, 0]), "cible": list(cible), "largeur": largeur,
-                "duree_ms": round(1000 * (time.perf_counter() - t0))}
+            if essais > 1:
+                pol = reseau.politique_essais(self.genes, essais)
+                st, trace = sim.rollout(lot, pol, essais, rappel)       # en direct : la variante gloutonne
+                k = int(reseau.choix_essai(st, pol.logp)[0])
+            else:
+                st, trace = sim.rollout(lot, reseau.politique(self.genes), 1, rappel)
+                k = 0
+        chemin = sim.trace_vers_chemin(lot, trace, 0, k, board.copper_layers)
+        return {"chemin": chemin, "arrive": bool(st["arrived"][0, k]), "cible": list(cible), "largeur": largeur,
+                "duree_ms": round(1000 * (time.perf_counter() - t0)), "essais": essais}
 
 
 # ===================================================================== connexions

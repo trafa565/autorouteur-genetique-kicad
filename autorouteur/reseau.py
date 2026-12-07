@@ -145,6 +145,44 @@ def forward(genes, vues, scal):
     return torch.cat([logits[..., :NB_MOUVEMENTS] + instinct * gain, logits[..., NB_MOUVEMENTS:]], -1)
 
 
+def politique_essais(genes, P, temperature=1.0, graine=0):
+    """Plusieurs essais par piste (plan « 90 », n°1) : l'individu 0 joue le choix glouton, les
+    P - 1 autres tirent leurs actions au hasard selon les préférences du réseau (même réseau).
+    choisir.logp garde la log-probabilité cumulée de chaque tracé (E, P) pour choisir ensuite."""
+    genes = genes.reshape(1, -1)
+    gen = torch.Generator(device=genes.device).manual_seed(graine)
+    def choisir(vues, scal, masque, p0=0, p1=None):
+        p1 = P if p1 is None else p1
+        logits = forward(genes.expand(p1 - p0, -1), vues, scal).float()
+        brut = logits.argmax(-1)
+        choisir.interdits.append(~masque.gather(-1, brut[..., None])[..., 0])
+        logits = logits.masked_fill(~masque, -1e9)
+        a = logits.argmax(-1)
+        if temperature > 0:
+            pr = torch.softmax(logits / temperature, -1)
+            s = torch.multinomial(pr.reshape(-1, pr.shape[-1]), 1, generator=gen).reshape(a.shape)
+            if p0 == 0:
+                s[:, 0] = a[:, 0]                     # individu 0 = glouton
+            a = s
+        g = torch.log_softmax(logits, -1).gather(-1, a[..., None])[..., 0] * masque.any(-1)
+        lp = choisir.logp
+        if lp is None or lp.shape[0] != g.shape[0]:
+            choisir.logp = lp = torch.zeros(g.shape[0], P, device=g.device)
+        lp[:, p0:p1] += g
+        return a
+    choisir.interdits = []
+    choisir.logp = None
+    return choisir
+
+
+def choix_essai(st, logp):
+    """Indice (E,) du tracé gardé parmi les essais : celui qui arrive et que le réseau trouve le
+    plus probable ; si aucun n'arrive, le glouton (individu 0)."""
+    sc = torch.where(st["arrived"], logp, torch.full_like(logp, -1e18))
+    best = sc.argmax(-1)
+    return torch.where(st["arrived"].any(-1), best, torch.zeros_like(best))
+
+
 DEMI_PRECISION = False   # convolutions en float16 sur GPU (plus rapide, décisions très légèrement différentes)
 
 

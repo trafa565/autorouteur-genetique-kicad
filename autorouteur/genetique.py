@@ -66,6 +66,8 @@ class Config:
     # qui améliorent la note sont appliquées ensemble, et gardées seulement si l'ensemble fait mieux.
     mutation_o: float = 0.02            # o : taille de la retouche
     couches_mutation: str = "d2"        # couches retouchées : noms séparés par des virgules (d2 = sortie, d1, v0...)
+    marge_record: float = 0.0           # un record doit battre le précédent d'au moins cette marge (bruit de la note)
+    favoriser_longues: float = 1.0      # > 1 : pistes > 5 mm et avec via tirées ce nombre de fois plus souvent
     penalite_interdit: float = 50.0     # points retirés de la note de sélection si 100 % des pas voulaient une
                                         # action interdite (le masque bloque, mais c'est une mauvaise décision)
 
@@ -388,11 +390,12 @@ class Entraineur:
         if self._fixes is None and n_fixes:
             # Pistes fixes : tirées une fois (toujours les mêmes pour un essai) et préparées une fois
             rf = random.Random(cfg.graine + 1)
-            self._fixes = self.d.preparer(rf.sample(items, n_fixes), rf)
+            self._fixes = self.d.preparer(self.d.tirer(items, n_fixes, rf, cfg.favoriser_longues), rf)
 
         def next_batch():
             n = min(cfg.exercices_par_generation - n_fixes, len(items))
-            return (self._fixes or []) + (self.d.preparer(self.rng.sample(items, n), self.rng) if n > 0 else [])
+            return (self._fixes or []) + (self.d.preparer(self.d.tirer(items, n, self.rng, cfg.favoriser_longues), self.rng)
+                                          if n > 0 else [])
 
         fut = pool.submit(next_batch)
         pbs, restants = None, 0
@@ -419,7 +422,8 @@ class Entraineur:
                     info["interdit_eval_pct"] = round(self.interdit_eval, 1)
                 if getattr(self, "par_carte", None):
                     info["validation_cartes"] = self.par_carte
-                if v is not None and v > self.etat.meilleure_validation:
+                info["validation_longueurs"] = donnees.dernier_par_longueur
+                if v is not None and v > self.etat.meilleure_validation + cfg.marge_record:
                     self.etat.meilleure_validation = v
                     self.etat.derniere_amelioration = self.etat.generation
                     donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.pop[0],

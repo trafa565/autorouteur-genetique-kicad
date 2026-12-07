@@ -60,14 +60,15 @@ def plateau(board):
     }
 
 
-def comparer(modele, dossier_donnees="donnees", carte_evaluation="auto", longueur_max_mm=30.0, device=None):
+def comparer(modele, dossier_donnees="donnees", carte_evaluation="auto", longueur_max_mm=30.0, device=None, essais=1):
     """Note un modèle sur la carte d'évaluation et renvoie tout ce qu'il faut pour l'aperçu."""
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     genes, infos = donnees.charger_modele(modele, device)          # fixe aussi la vision
     d = donnees.Donnees(dossier_donnees, carte_evaluation, longueur_max_mm, augmentation=False)
     pbs = d.problemes_evaluation()
-    note, arrivee, traces = donnees.evaluer(genes, pbs, device, cles=d.eval_cles)
+    note, arrivee, traces = donnees.evaluer(genes, pbs, device, cles=d.eval_cles, essais=essais)
     par_carte = donnees.dernier_par_carte
+    par_longueur = donnees.dernier_par_longueur
     instinct, _, _ = donnees.evaluer(donnees.genes_instinct(device), pbs, device, cles=d.eval_cles)
     instinct_par_carte = donnees.dernier_par_carte
     # Plusieurs cartes d'évaluation : l'aperçu montre la première, la note couvre toutes
@@ -84,7 +85,7 @@ def comparer(modele, dossier_donnees="donnees", carte_evaluation="auto", longueu
                       "note": round(tr["note"], 1), "arrive": tr["arrive"],
                       "segments": ex.get("segment_ids", []), "vias": ex.get("via_ids", [])})
     return {"carte": d.carte_evaluation, "note": note, "arrivee_pct": arrivee, "instinct": instinct,
-            "par_carte": par_carte, "instinct_par_carte": instinct_par_carte,
+            "par_carte": par_carte, "instinct_par_carte": instinct_par_carte, "par_longueur": par_longueur, "essais": essais,
             "vision": sim.VISION, "infos": {k: v for k, v in infos.items() if k not in ("genes",)},
             "plateau": plateau(board), "exercices": liste}
 
@@ -206,6 +207,7 @@ def main(argv=None):
     ap.add_argument("--donnees", default="donnees")
     ap.add_argument("--carte-evaluation", default="auto")
     ap.add_argument("--appareil")
+    ap.add_argument("--essais", type=int, default=1, dest="nb_essais", help="tracés essayés par piste (on garde le meilleur, défaut 1)")
     args = ap.parse_args(argv)
     print(f"{'essai':40s} {'mode':10s} {'vision':10s} {'note':>6s} {'arrivées':>9s}")
     instinct = None
@@ -215,7 +217,7 @@ def main(argv=None):
             print(f"{e:40s} (pas encore de meilleur_modele.pt)")
             continue
         try:
-            r = comparer(m, args.donnees, args.carte_evaluation, device=args.appareil)
+            r = comparer(m, args.donnees, args.carte_evaluation, device=args.appareil, essais=args.nb_essais)
         except ValueError as err:
             print(f"{e:40s} {err}")
             continue

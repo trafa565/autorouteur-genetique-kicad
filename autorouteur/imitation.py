@@ -51,6 +51,8 @@ class ConfigImitation:
     plateau_lots: int = 40           # mode courbe : la précision a plafonné si les plateau_lots derniers lots
     plateau_gain: float = 1.0        # ne gagnent pas plateau_gain points sur les plateau_lots précédents
     longueur_max_mm: float = 30.0
+    favoriser_longues: float = 1.0      # > 1 : pistes > 5 mm et avec via tirées ce nombre de fois plus souvent
+    marge_record: float = 0.0           # un record doit battre le précédent d'au moins cette marge
     evaluation_tous_les: int = 10       # lots de 128 : une évaluation toutes les ~7 minutes
     sauvegarde_tous_les: int = 10
     carte_evaluation: str = "auto"
@@ -254,7 +256,7 @@ class Imitateur:
         debut_session = time.time()
         while time.time() < fin_epoch and not os.path.exists(arret):
             t0 = time.time()
-            batch = self.rng.sample(items, min(cfg.exercices_par_lot, len(items)))
+            batch = self.d.tirer(items, cfg.exercices_par_lot, self.rng, cfg.favoriser_longues)
             pbs = self.d.preparer(batch, self.rng)
             beta = self.part_dagger()
             lr = self.taux((t0 - debut_session) / max(1.0, fin_epoch - debut_session))
@@ -280,7 +282,8 @@ class Imitateur:
                             interdit_eval_pct=None if self.interdit_eval_pct is None else round(self.interdit_eval_pct, 1))
                 if self.par_carte:
                     info["validation_cartes"] = self.par_carte
-                if note is not None and note > self.etat.meilleure_evaluation:
+                info["validation_longueurs"] = donnees.dernier_par_longueur
+                if note is not None and note > self.etat.meilleure_evaluation + cfg.marge_record:
                     self.etat.meilleure_evaluation = note
                     donnees.sauver_modele(self.chemin("meilleur_modele.pt"), self.genes, iteration=self.etat.iteration,
                                           validation=note, mode="imitation")
