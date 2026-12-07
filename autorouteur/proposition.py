@@ -43,7 +43,8 @@ class Proposeur:
         return b
 
     # ------------------------------------------------------------------ proposition
-    def proposer(self, board, depart, largeur=None, via=None, cible=None, progres=None, intervalle=0.15, essais=1):
+    def proposer(self, board, depart, largeur=None, via=None, cible=None, progres=None, intervalle=0.15, essais=1,
+                 retour=False):
         """depart : {"x", "y", "couche", "net"} (mm, nom de couche, numéro d'équipotentielle
         de `board`). cible : (x, y, couche) ou None pour la pastille la plus proche de la même
         équipotentielle qui n'est pas encore reliée au départ.
@@ -98,10 +99,10 @@ class Proposeur:
         with torch.inference_mode():
             if essais > 1:
                 pol = reseau.politique_essais(self.genes, essais)
-                st, trace = sim.rollout(lot, pol, essais, rappel)       # en direct : la variante gloutonne
+                st, trace = (sim.rollout_retour if retour else sim.rollout)(lot, pol, essais, rappel)  # en direct : la gloutonne
                 k = int(reseau.choix_essai(st, pol.logp)[0])
             else:
-                st, trace = sim.rollout(lot, reseau.politique(self.genes), 1, rappel)
+                st, trace = (sim.rollout_retour if retour else sim.rollout)(lot, reseau.politique(self.genes), 1, rappel)
                 k = 0
         chemin = sim.trace_vers_chemin(lot, trace, 0, k, board.copper_layers)
         return {"chemin": chemin, "arrive": bool(st["arrived"][0, k]), "cible": list(cible), "largeur": largeur,

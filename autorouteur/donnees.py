@@ -175,7 +175,7 @@ class Donnees:
 
 # ===================================================================== évaluation commune
 
-def evaluer(genes, problemes, device, bloc=16, cles=None, essais=1):
+def evaluer(genes, problemes, device, bloc=16, cles=None, essais=1, retour=False):
     """Note moyenne (0 à 100) d'un réseau (genes : vecteur ou (1, N)) sur des problèmes.
     Avec cles (la carte de chaque problème) et plusieurs cartes, la note est la moyenne des notes
     par carte (chaque carte compte autant), et dernier_par_carte garde le détail.
@@ -194,11 +194,11 @@ def evaluer(genes, problemes, device, bloc=16, cles=None, essais=1):
             lot = sim.Lot(pbs, device)
             if essais > 1:
                 pol = reseau.politique_essais(genes, essais, graine=k)
-                st, tr = sim.rollout(lot, pol, essais)
+                st, tr = (sim.rollout_retour if retour else sim.rollout)(lot, pol, essais)
                 n, _ = sim.noter_lot(lot, st, tr)
                 ch = reseau.choix_essai(st, pol.logp)
             else:
-                st, tr = sim.rollout(lot, reseau.politique(genes), 1)
+                st, tr = (sim.rollout_retour if retour else sim.rollout)(lot, reseau.politique(genes), 1)
                 n, _ = sim.noter_lot(lot, st, tr)
                 ch = torch.zeros(len(pbs), dtype=torch.long, device=n.device)
             ar = torch.arange(len(pbs), device=n.device)

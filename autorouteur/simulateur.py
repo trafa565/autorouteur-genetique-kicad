@@ -1059,6 +1059,86 @@ class Lot:
         st["alive"] &= ~arrive_now
 
 
+def rollout_retour(lot, policy, P, rappel=None, retours=6, recul=3):
+    """Comme rollout, avec sortie d'impasse par retour en arrière (plan « 90 », n°3).
+
+    Quand une piste n'a plus aucun mouvement permis, au lieu de s'arrêter, elle revient
+    `recul` x (numéro du retour) points en arrière sur son propre tracé et y interdit le mouvement
+    qu'elle avait choisi : le réseau prend alors son choix suivant. Au plus `retours` retours par
+    piste ; ensuite elle s'arrête comme avant. Ne regarde jamais votre piste : utilisable dans KiCad.
+    Renvoie (st, trace) comme rollout ; st["n_retours"] compte les retours faits."""
+    st = lot.initial(P)
+    E = st["pos"].shape[0]
+    bloc = lot.taille_bloc(P)
+    cles = [k for k, v in st.items() if torch.is_tensor(v)]
+    hist = []                                  # état avant chaque pas (global)
+    acts = []                                  # action jouée à chaque pas (E, P)
+    traces_pos = [st["pos"].clone()]
+    traces_slot = [st["slot"].clone()]
+    traces_alive = [torch.ones_like(st["alive"])]
+    n_ret = torch.zeros((E, P), dtype=torch.long, device=st["pos"].device)
+    st["n_retours"] = n_ret
+    ban = torch.zeros((E, P, NB_ACTIONS), dtype=torch.bool, device=st["pos"].device)
+    ee, pp = torch.meshgrid(torch.arange(E, device=n_ret.device), torch.arange(P, device=n_ret.device), indexing="ij")
+    for _ in range(int(lot.max_steps * 1.5)):
+        if not st["alive"].any():
+            break
+        mask = lot.masque_actions(st) & ~ban
+        coince = st["alive"] & ~st["finish"] & ~mask.any(-1) & (n_ret < retours) & (len(hist) > 0)
+        if coince.any():
+            # Retour en arrière : chaque piste coincée remonte de k points valides sur son tracé
+            valid = torch.stack(traces_alive, 2)                        # (E, P, T)
+            T = valid.shape[2]
+            rang = valid.long().cumsum(2)                               # numéro du point valide
+            k = recul * (n_ret + 1)
+            cible = (rang[..., -1] - k).clamp(min=1)                    # rang du point où revenir
+            g = (rang >= cible[..., None]).float().argmax(2)            # pas global de ce point
+            g = torch.minimum(g, torch.full_like(g, len(hist) - 1))
+            for key in cles:
+                if key in ("n_pas", "n_interdits", "n_retours"):
+                    continue
+                pile = torch.stack([h[key] for h in hist], 0)           # (T, E, P, ...)
+                restaure = pile[g, ee, pp]
+                st[key] = torch.where(coince.reshape(E, P, *([1] * (restaure.dim() - 2))), restaure, st[key])
+            # le tracé abandonné n'en fait plus partie
+            tt = torch.arange(T, device=valid.device)
+            efface = coince[..., None] & (tt[None, None, :] > g[..., None])
+            for j in range(T):
+                if efface[..., j].any():
+                    traces_alive[j] = traces_alive[j] & ~efface[..., j]
+            # interdire, au point de retour, le mouvement choisi la dernière fois
+            a_pris = torch.stack(acts, 0)[g, ee, pp]                    # (E, P)
+            ban = torch.where(coince[..., None], torch.nn.functional.one_hot(a_pris.clamp(min=0), NB_ACTIONS).bool(), ban)
+            n_ret += coince.long()
+            st.pop("_mv_ok", None)
+            mask = lot.masque_actions(st) & ~ban
+        st["_impasse"] = ~mask.any(-1)
+        hist.append({key: st[key].clone() for key in cles if key not in ("n_retours",)})
+        actions = []
+        for p0 in range(0, P, bloc):
+            p1 = min(P, p0 + bloc)
+            vues, scal = lot.observe(st, p0, p1)
+            actions.append(policy(vues, scal, mask[:, p0:p1], p0, p1))
+        action = torch.cat(actions, 1)
+        acts.append(action.clone())
+        ban = torch.zeros_like(ban)
+        was_alive = st["alive"].clone()
+        interdits = getattr(policy, "interdits", None)
+        if interdits:
+            actif = (st["alive"] & ~st["finish"]).float()
+            st["n_pas"] += actif
+            st["n_interdits"] += torch.cat(interdits, 1).float() * actif
+            interdits.clear()
+        lot.step(st, action)
+        traces_pos.append(st["pos"].clone())
+        traces_slot.append(st["slot"].clone())
+        traces_alive.append(was_alive & ~st["crashed"])
+        if rappel is not None:
+            rappel(st)
+    trace = {"pos": torch.stack(traces_pos, 2), "slot": torch.stack(traces_slot, 2), "valid": torch.stack(traces_alive, 2)}
+    return st, trace
+
+
 def rollout(lot, policy, P, rappel=None):
     """Fait router tous les exercices du lot par les P réseaux.
 

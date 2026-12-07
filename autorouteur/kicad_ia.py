@@ -256,7 +256,7 @@ def ecrire_fantomes(ids):
 
 
 def lire_reglages():
-    d = {"calque": "Eco2.User", "touche": "Espace", "auto_selection": True, "auto_trace": True, "gpu": False, "essais": 8}
+    d = {"calque": "Eco2.User", "touche": "Espace", "auto_selection": True, "auto_trace": True, "gpu": False, "essais": 8, "retour": True}
     try:
         with open(REGLAGES, encoding="utf-8") as f:
             d.update(json.load(f))
@@ -375,6 +375,9 @@ class Fenetre:
         self.v_gpu = tk.BooleanVar(value=R["gpu"])
         ttk.Checkbutton(f, text="Carte graphique (plus lente pour une seule piste : à laisser décochée)", variable=self.v_gpu,
                         command=lambda: (self.sauver_reglages(), self.charger_modele())).grid(row=4, column=0, columnspan=4, sticky="w")
+        self.v_retour = tk.BooleanVar(value=R.get("retour", True))
+        ttk.Checkbutton(f, text="Sortir des impasses (revenir en arrière quand la piste est bloquée)", variable=self.v_retour,
+                        command=self.sauver_reglages).grid(row=8, column=0, columnspan=4, sticky="w")
         ttk.Label(f, text="Essais par piste").grid(row=7, column=0, sticky="w")
         self.v_essais = tk.StringVar(value=str(R.get("essais", 8)))
         c = ttk.Combobox(f, textvariable=self.v_essais, values=["1", "4", "8", "16"], width=4, state="readonly")
@@ -430,7 +433,7 @@ class Fenetre:
         self.appliquer_touche()
         d = {"calque": self.calque(), "touche": self.v_touche.get(), "auto_selection": self.v_auto.get(),
              "auto_trace": self.v_trace.get(), "gpu": self.v_gpu.get(), "direct": self.v_direct.get(),
-             "essais": int(self.v_essais.get() or 1)}
+             "essais": int(self.v_essais.get() or 1), "retour": self.v_retour.get()}
         try:
             with open(REGLAGES, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=1)
@@ -561,6 +564,7 @@ class Fenetre:
             return
         pont, prop, calque, direct = self.pont, self.proposeur, self.calque(), self.v_direct.get()
         essais = int(self.v_essais.get() or 1)
+        retour = self.v_retour.get()
         self.resultat = None        # l'ancienne proposition n'est plus valable
         self.etat("Calcul de la proposition...")
 
@@ -623,7 +627,7 @@ class Fenetre:
                 except Exception as e:  # noqa: BLE001 : KiCad occupé un instant, on continue
                     log("en direct :", e)
             r = prop.proposer(board, {"x": x, "y": y, "couche": couche, "net": net}, largeur=largeur, via=via,
-                              progres=en_direct if direct else None, essais=essais)
+                              progres=en_direct if direct else None, essais=essais, retour=retour)
             if "erreur" in r:
                 return r["erreur"]
             t1 = time.perf_counter()
