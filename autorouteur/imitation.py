@@ -70,6 +70,8 @@ class EtatImitation:
     temps_total_s: float = 0.0
     historique: list = field(default_factory=list)
     debut_dagger: int = None             # mode courbe : lot où la précision a plafonné
+    debut_session: float = None          # début de la session (pour la courbe du taux après une reprise)
+    fin_session: float = None
 
 
 class Imitateur:
@@ -253,7 +255,11 @@ class Imitateur:
         arret = self.chemin("ARRETER")
         if os.path.exists(arret):
             os.remove(arret)
-        debut_session = time.time()
+        # Après une reprise (coupure, fenêtre fermée) vers la même heure de fin, on garde la même
+        # courbe de taux : sinon le taux remonterait d'un coup et abîmerait le réseau
+        if self.etat.fin_session is None or abs(self.etat.fin_session - fin_epoch) > 120:
+            self.etat.debut_session, self.etat.fin_session = time.time(), fin_epoch
+        debut_session = self.etat.debut_session
         while time.time() < fin_epoch and not os.path.exists(arret):
             t0 = time.time()
             batch = self.d.tirer(items, cfg.exercices_par_lot, self.rng, cfg.favoriser_longues)
